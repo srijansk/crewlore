@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - action.yml
+      - action-requirements.txt
       - src/lore/review.py
       - src/lore/cli.py
       - tests/fixtures/action-book/**
@@ -38,6 +39,16 @@ jobs:
           # One runner keeps the comment; the others prove the install and the review.
           comment: ${{ matrix.os == 'ubuntu-latest' && 'declined' || 'never' }}
 
+      # The same review again in the same job: the comment the first run left must be
+      # found and left as it is, never joined by a second.
+      - name: Review it a second time
+        id: again
+        if: matrix.os == 'ubuntu-latest'
+        uses: ./
+        with:
+          path: tests/fixtures/action-book
+          comment: declined
+
       - name: Check what the action reported
         shell: bash
         env:
@@ -45,18 +56,27 @@ jobs:
           DECLINED: ${{ steps.review.outputs.declined }}
           FLAGGED: ${{ steps.review.outputs.flagged }}
           COMMENT: ${{ steps.review.outputs.comment }}
+          AGAIN: ${{ steps.again.outputs.comment }}
           EXPECT_COMMENT: ${{ matrix.os == 'ubuntu-latest' }}
         run: |
           set -euo pipefail
-          echo "claims=$CLAIMS declined=$DECLINED flagged=$FLAGGED comment=$COMMENT"
+          echo "claims=$CLAIMS declined=$DECLINED flagged=$FLAGGED comment=$COMMENT again=$AGAIN"
           for n in "$CLAIMS" "$DECLINED" "$FLAGGED"; do
             case "$n" in ''|*[!0-9]*) echo "::error::not a count: '$n'"; exit 1 ;; esac
           done
           # Every path that triggers this workflow sits under a fixture claim's scope.
           [ "$CLAIMS" -ge 1 ] || { echo "::error::no fixture claim matched"; exit 1; }
-          [ "$DECLINED" -le "$CLAIMS" ] && [ "$FLAGGED" -le "$DECLINED" ]
+          if [ "$DECLINED" -gt "$CLAIMS" ] || [ "$FLAGGED" -gt "$DECLINED" ]; then
+            echo "::error::the counts do not nest"; exit 1
+          fi
           if [ "$EXPECT_COMMENT" = "true" ]; then
             case "$COMMENT" in posted|updated|unchanged|cleared|none) ;; *) echo "::error::comment was '$COMMENT'"; exit 1 ;; esac
+            # Whatever the first run did, the second finds the pull request as it left it.
+            case "$COMMENT:$AGAIN" in
+              none:none) ;;
+              posted:unchanged|updated:unchanged|unchanged:unchanged|cleared:unchanged) ;;
+              *) echo "::error::the second run reported '$AGAIN' after '$COMMENT'"; exit 1 ;;
+            esac
           else
             [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }
           fi

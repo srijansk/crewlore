@@ -53,7 +53,7 @@ If you're fixing a bug, please include a regression test that fails on `main` an
 
 A release is a commit on `main` followed by a tag. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the sdist and wheel, publishes them to PyPI through trusted publishing, and creates the GitHub release with that version's CHANGELOG section as the notes. The workflow refuses a tag whose version does not match `pyproject.toml`. In order:
 
-1. Bump the version in `pyproject.toml`, `src/lore/__init__.py` and `CITATION.cff` (`version`, and `date-released` to the release date). Bump the two `version` fields in `server.json`, and the `uses: srijansk/crewlore@vX.Y.Z` line in `README.md` and `docs/review.md`; `tests/unit/test_review_action.py` fails until the pin matches.
+1. Bump the version in `pyproject.toml`, `src/lore/__init__.py` and `CITATION.cff` (`version`, and `date-released` to the release date). Bump the two `version` fields in `server.json`, and the `uses: srijansk/crewlore@vX.Y.Z` line in `README.md` and `docs/review.md`; `tests/unit/test_review_action.py` fails until the pin matches. After any change to `uv.lock`, regenerate `action-requirements.txt` with the `uv export` command in its header; the same test fails on drift.
 2. Rename the CHANGELOG `## Unreleased` heading to `## X.Y.Z — YYYY-MM-DD`.
 3. Run `uv lock` so `uv.lock` records the new version.
 4. Run `uv run python scripts/export_plugin.py` so `plugins/crewlore/.claude-plugin/plugin.json` follows the version; `tests/unit/test_claude_plugin.py` fails until it does.

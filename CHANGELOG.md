@@ -4,7 +4,10 @@
 
 ### Added
 
-- **A GitHub Action for `lore review`.** `uses: srijansk/crewlore@v0.6.0` in a pull-request workflow reviews the pull request against the repository's committed `.lore/` and keeps one comment on it when declined work covers a changed file, quoting the source. It calls no model and needs no key. The `comment` input sets the bar (`declined` by default, or `flagged`, `claims`, `always`, `never`), `fail-on-flagged` turns a flag into a failed step, and the outputs give the counts and what became of the comment. The action installs crewlore from its own pinned checkout into a private virtual environment, runs no other action inside it, and writes the report to the job summary. On a fork's pull request under the `pull_request` event it warns instead of failing; `docs/review.md` shows the `pull_request_target` form and why it is safe for this action. A self-test workflow runs the action on this repository's own pull requests, on Linux, macOS and Windows.
+- **A GitHub Action for `lore review`.** `uses: srijansk/crewlore@v0.6.0` in a pull-request workflow reviews the pull request against the repository's committed `.lore/` and keeps one comment on it when a declined claim covers a changed file, quoting the source. It calls no model and needs no key. The `comment` input sets the bar (`declined` by default, or `flagged`, `claims`, `always`, `never`), `fail-on-flagged` turns a flag into a failed step, and the outputs give the counts and what became of the comment. The report is always written to the job summary. A checkout with no `.lore/` is a warning, not a failure.
+- **What the action runs.** It installs its dependencies into a private virtual environment as wheels pinned by hash (`action-requirements.txt`, exported from `uv.lock`, without a model SDK), runs crewlore from the action's own pinned checkout, and runs Python isolated from the runner's temp directory, so no file in the reviewed repository is imported or executed. No other action runs inside it.
+- **Fork pull requests.** Under the `pull_request` event a fork's token is read-only: the action warns, leaves the report in the job summary and passes. `docs/review.md` shows the `pull_request_target` form, GitHub's default policy that blocks that event in public repositories, and why this action is safe under it. These paths are covered by tests that run the action's script against a read-only stand-in for `gh`, not yet by a live fork pull request.
+- **A self-test workflow** runs the action on this repository's own pull requests on Linux, macOS and Windows, twice on Linux, and requires the second run to leave the comment as it found it.
 - **`lore review --comment-when`** sets what must be in scope before a comment is written: `always`, `claims`, `declined` or `flagged`.
 - **`lore review --markdown-file PATH`** appends the Markdown report to a file, such as a CI job summary.
 - **`python -m lore`** runs the CLI without the console script on `PATH`.
@@ -12,9 +15,15 @@
 
 ### Changed
 
-- **`lore review --comment` keeps one comment per pull request.** It used to add a comment on every run. The comment now opens with a hidden marker, and a later run rewrites the marked comment the same account wrote instead of adding another; someone else's comment is never rewritten, even one that copies the marker. When a push takes the change below the `--comment-when` bar, the earlier comment is rewritten to one line saying so.
-- **The comment leads with declined work.** Declined claims that cover the changed files are listed with their alternative and a quoted source each, ten at most; current claims are folded under a summary line; the footer links to the project.
-- **A comment that cannot be written exits 6, not 1,** after the report is printed, so a script can tell a missing comment from a review that did not run.
+- **`lore review --comment` keeps one comment per pull request.** It used to add a comment on every run. The comment now opens with a hidden marker, and a later run rewrites the marked comment the same account wrote instead of adding another; someone else's comment is never rewritten, even one that copies the marker. When a push takes the change below the `--comment-when` bar, the earlier comment is rewritten to say its report is out of date.
+- **The comment leads with declined work.** Declined claims that cover the changed files are listed with their alternative and a quoted source each, ten at most; current claims are folded under a summary line; a field longer than 1,500 characters is cut; the footer links to the project.
+- **A comment that cannot be written exits 6, not 1,** after the report is printed, so a script can tell a missing comment from a review that did not run. Exit 6 takes precedence over `--exit-code`'s 5.
+- **PyYAML is locked at 6.0.4,** the first release with wheels for Python 3.15.
+
+### Fixed
+
+- **A pull request's file names are read as JSON strings,** so a name that holds a line break or another line-separating character is one name, not two.
+- **A comment body is sent to GitHub as bytes,** so Windows no longer rewrites its line ends, and a stored body with `\r\n` line ends compares equal to the same report.
 
 ## 0.5.3 — 2026-10-22
 

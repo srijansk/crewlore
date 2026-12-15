@@ -101,7 +101,7 @@ The plugin is the same `/lore` skill (invoked as `/crewlore:lore`) and the same 
 
 ## Check pull requests against it
 
-A pull request that touches work the team already tried and declined gets one comment saying so, with the quote. Commit `.lore/` and add this workflow:
+A pull request that changes files where the team already tried something and declined it gets one comment saying so, with the quote. Commit `.lore/` and add this workflow:
 
 ```yaml
 # .github/workflows/crewlore-review.yml
@@ -112,11 +112,16 @@ on:
 permissions:
   contents: read
   pull-requests: write
+concurrency:
+  group: crewlore-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   review:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}   # review against the claims the team already has
       - uses: srijansk/crewlore@v0.6.0
 ```
 
@@ -131,12 +136,15 @@ The comment looks like this:
 > - `decision · not adopted` `services/billing`: `Storing the Stripe idempotency key in Redis was proposed and rejected in review because the check has to run inside the database transaction.`
 >   - instead: `keep the key in the same transaction as the charge`
 >   - source: `services/billing/webhook.py:88`: `Don't put the key in Redis. Must be inside the transaction.`
+>
+> <sub>From this repository's `.lore/`. Claims are evidence, not verdicts. Posted by [crewlore](https://github.com/srijansk/crewlore).</sub>
 
-- **No model, no key.** The check reads the committed claims and the pull request's title, description and file names. Building the book needs a model; checking a pull request against it does not.
-- **One comment, kept current.** Later pushes rewrite the same comment. By default it speaks only when declined work covers a changed file, and it never fails the build unless you set `fail-on-flagged`.
+- **No model, no key.** The check reads the committed claims and the pull request's title, description and file names. Building the book needs a model; checking a pull request against it does not, and the action does not install a model SDK.
+- **One comment, kept current.** Later pushes rewrite the same comment. By default it speaks when a declined claim covers a changed file; `comment: flagged` is quieter and speaks only when the pull request's own title and description read like the declined approach. What it finds never fails the build unless you set `fail-on-flagged`.
+- **Nothing of yours is run.** It reads `.lore/` as data and the pull request as text through the GitHub API, in a private environment whose dependencies are pinned by hash. No file in your repository is imported or executed.
 - **The same check locally:** `lore review` on your branch before you push.
 
-Inputs, outputs, and how to run it on pull requests from forks are in [`docs/review.md`](https://github.com/srijansk/crewlore/blob/main/docs/review.md#in-github-actions).
+Inputs, outputs, how often it comments, and pull requests from forks are in [`docs/review.md`](https://github.com/srijansk/crewlore/blob/main/docs/review.md#in-github-actions).
 
 ## What you get
 

@@ -39,6 +39,9 @@ REPROPOSAL_MIN_SHARED_WORDS = 2
 _TEMPLATE_WORDS = frozenset(
     "tried adopted declined rejected reverted proposed merged instead".split()
 )
+# One claim field (a statement, a quote) in the Markdown report is cut past this many
+# characters, so a single long field cannot use up the comment.
+MARKDOWN_FIELD_CHARS = 1500
 # Anchors quoted per flagged claim in the Markdown report; a declined claim that is
 # listed without being flagged carries its first.
 MARKDOWN_ANCHORS = 2
@@ -191,17 +194,22 @@ def review(claims: list[Claim], change: Change) -> Report:
 
 
 def _run(cmd: list[str], cwd: Path | None = None, stdin: str | None = None) -> str:
+    # Bytes both ways: text mode would write a comment body's line ends as \r\n on
+    # Windows, and GitHub stores what it is sent.
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=False, cwd=cwd, input=stdin,
+            cmd, capture_output=True, check=False, cwd=cwd,
+            input=None if stdin is None else stdin.encode("utf-8"),
+            stdin=subprocess.DEVNULL if stdin is None else None,
         )
     except FileNotFoundError as exc:
         raise ChangeError(f"{cmd[0]} is not installed") from exc
+    out = proc.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
     if proc.returncode != 0:
-        detail = sanitize_line(proc.stderr.strip() or proc.stdout.strip())
+        err = proc.stderr.decode("utf-8", "replace")
+        detail = sanitize_line(err.strip() or out.strip())
         raise ChangeError(f"{' '.join(cmd[:3])} failed: {detail}")
-    return proc.stdout
+    return out
 
 
 def _paths(output: str) -> list[str]:
@@ -279,11 +287,16 @@ def github_change(number: int, repo_slug: str | None = None, cwd: Path | None = 
     listing = _run(
         [
             "gh", "api", "--paginate", f"repos/{slug}/pulls/{number}/files",
-            "--jq", ".[] | .filename, (.previous_filename // empty)",
+            "--jq", ".[] | .filename, (.previous_filename // empty) | @json",
         ],
         cwd=cwd,
     )
-    files = list(dict.fromkeys(ln for ln in listing.splitlines() if ln))
+    try:
+        # One JSON string per line: a file name may hold any character, a line break
+        # included, and only "\n" separates what jq prints.
+        files = list(dict.fromkeys(json.loads(ln) for ln in listing.split("\n") if ln.strip()))
+    except json.JSONDecodeError as exc:
+        raise ChangeError("gh returned file names that could not be read") from exc
     expected = data.get("changedFiles")
     if isinstance(expected, int) and expected > GITHUB_FILES_CAP:
         raise ChangeError(
@@ -356,9 +369,10 @@ def _wrote(comment: dict, viewer: str) -> bool:
     )
 
 
-def own_comment(number: int, slug: str, cwd: Path | None = None) -> tuple[int, str] | None:
-    """The id and body of the review comment this account already wrote on the pull
-    request, or None. Someone else's comment that copies the marker is never taken:
+def own_comments(number: int, slug: str, cwd: Path | None = None) -> list[tuple[int, str]]:
+    """The id and body of every review comment this account already wrote on the pull
+    request, oldest first. There is normally one; two runs that started together can
+    each have posted. Someone else's comment that copies the marker is never taken:
     rewriting it would put this report under their name."""
     owner, _, name = slug.partition("/")
     if not owner or not name:
@@ -371,7 +385,10 @@ def own_comment(number: int, slug: str, cwd: Path | None = None) -> tuple[int, s
         ],
         cwd=cwd,
     )
-    for line in pages.splitlines():
+    found: list[tuple[int, str]] = []
+    # "\n" only: gh prints a page per line, and a comment body may hold other
+    # characters that `splitlines` would break a page on.
+    for line in pages.split("\n"):
         if not line.strip():
             continue
         try:
@@ -382,8 +399,20 @@ def own_comment(number: int, slug: str, cwd: Path | None = None) -> tuple[int, s
         for comment in page.get("comments") or []:
             body = str(comment.get("body") or "")
             if body.startswith(COMMENT_MARKER) and _wrote(comment, viewer):
-                return int(comment["id"]), body
-    return None
+                found.append((int(comment["id"]), body))
+    return found
+
+
+def own_comment(number: int, slug: str, cwd: Path | None = None) -> tuple[int, str] | None:
+    """The first of `own_comments`, or None."""
+    found = own_comments(number, slug, cwd)
+    return found[0] if found else None
+
+
+def _same_text(a: str, b: str) -> bool:
+    """Whether two comment bodies say the same thing: GitHub stores a comment without
+    its trailing newline, and with \r\n line ends when it was sent them."""
+    return a.replace("\r\n", "\n").strip() == b.replace("\r\n", "\n").strip()
 
 
 def edit_comment(comment_id: int, body: str, slug: str, cwd: Path | None = None) -> None:
@@ -420,19 +449,21 @@ def sync_comment(
     comment existed and none was due).
     """
     slug = _slug(repo_slug, cwd)
-    existing = own_comment(number, slug, cwd)
+    existing = own_comments(number, slug, cwd)
     due = worth_comment(report, when)
-    if existing is None:
+    if not existing:
         if not due:
             return "none"
         post_comment(number, render_markdown(report), slug, cwd)
         return "posted"
-    comment_id, current = existing
     body = render_markdown(report, brief=not due)
-    # GitHub stores a comment without its trailing newline.
-    if current.strip() == body.strip():
+    # More than one only when two runs raced; each is brought to the same text, so
+    # none is left describing an older state of the change.
+    stale = [comment_id for comment_id, current in existing if not _same_text(current, body)]
+    for comment_id in stale:
+        edit_comment(comment_id, body, slug, cwd)
+    if not stale:
         return "unchanged"
-    edit_comment(comment_id, body, slug, cwd)
     return "updated" if due else "cleared"
 
 
@@ -486,6 +517,8 @@ def code(text: object) -> str:
     before it reads inline code, so a `|` in a claim would end the span.
     """
     cleaned = sanitize_line(text).replace("`", "'")
+    if len(cleaned) > MARKDOWN_FIELD_CHARS:
+        cleaned = cleaned[:MARKDOWN_FIELD_CHARS].rstrip() + " [...]"
     return f"`{cleaned}`" if cleaned else "`(empty)`"
 
 
@@ -546,18 +579,28 @@ _FOOTER = (
 )
 
 
+_BRIEF = (
+    "Nothing to raise on this change as it stands. The report that was here earlier "
+    "is out of date."
+)
+_CUT = "<sub>Report cut here; `lore review` locally prints it in full.</sub>"
+
+
 def render_markdown(report: Report, *, brief: bool = False) -> str:
-    """The report as a pull-request comment. `brief` keeps the opening line only: what
-    an earlier comment is rewritten to once the change no longer calls for one."""
-    lines = [COMMENT_MARKER, "### crewlore review", "", _headline(report)]
+    """The report as a pull-request comment. `brief` says only that there is nothing to
+    raise: what an earlier comment is rewritten to once the change no longer calls for
+    one."""
+    lines = [COMMENT_MARKER, "### crewlore review", "", _BRIEF if brief else _headline(report)]
     flagged = [] if brief else report.flagged
     for m in flagged:
-        lines.append("")
-        lines.append(f"> **Declined before.** {code(m.claim.statement)}")
+        # A blank quoted line between the parts: a job summary joins adjacent lines
+        # into one paragraph, where a comment would break them.
+        parts = [f"**Declined before.** {code(m.claim.statement)}"]
         if m.claim.action:
-            lines.append(f"> **Instead:** {code(m.claim.action)}")
-        for a in m.claim.anchors[:MARKDOWN_ANCHORS]:
-            lines.append(f"> {_quoted(a)}")
+            parts.append(f"**Instead:** {code(m.claim.action)}")
+        parts += [_quoted(a) for a in m.claim.anchors[:MARKDOWN_ANCHORS]]
+        lines.append("")
+        lines.append("\n>\n".join(f"> {part}" for part in parts))
     declined = [] if brief else [m for m in report.declined if not m.flagged]
     if declined:
         lines.append("")
@@ -584,7 +627,9 @@ def render_markdown(report: Report, *, brief: bool = False) -> str:
     if len(text.encode("utf-8")) > MARKDOWN_MAX_BYTES:
         cut = text.encode("utf-8")[:MARKDOWN_MAX_BYTES].decode("utf-8", "ignore")
         cut = cut.rsplit("\n", 1)[0]
-        text = cut + "\n\n<sub>Report cut here; `lore review` locally prints it in full.</sub>"
+        # A cut inside the folded list would leave it open and fold the notice away.
+        closing = "\n\n</details>" if cut.count("<details>") > cut.count("</details>") else ""
+        text = f"{cut}{closing}\n\n{_CUT}"
     return text
 
 

@@ -216,12 +216,45 @@ def test_markdown_report_lists_declined_work_apart_and_caps_each_list():
     assert "<details>" not in none
 
 
-def test_brief_markdown_keeps_the_marker_the_opening_line_and_the_footer_only():
+def test_brief_markdown_says_only_that_the_earlier_report_is_out_of_date():
     report = review([CURRENT, DECLINED], REPROPOSAL)
     brief = render_markdown(report, brief=True).splitlines()
     assert brief[0] == mod.COMMENT_MARKER and brief[1] == "### crewlore review"
     assert len(brief) == 6 and brief[-1].startswith("<sub>")
     assert not any(line.startswith((">", "-", "<details")) for line in brief)
+    # No count of claims it then does not list: the same words whatever is in scope.
+    assert brief[3].startswith("Nothing to raise") and "declined" not in brief[3]
+    assert render_markdown(review([], REPROPOSAL), brief=True).splitlines() == brief
+
+
+def test_flagged_parts_are_separate_quoted_paragraphs():
+    # A job summary joins adjacent lines into one paragraph; a blank quoted line
+    # between the parts keeps them apart there and in a comment.
+    md = render_markdown(review([DECLINED], REPROPOSAL)).splitlines()
+    start = next(i for i, line in enumerate(md) if line.startswith("> **Declined before.**"))
+    block = md[start:md.index("", start)]
+    assert block[1::2] == [">"] * (len(block) // 2) and len(block) % 2 == 1
+    assert block[2].startswith("> **Instead:**") and all(ln.startswith(">") for ln in block)
+
+
+def test_a_cut_inside_the_folded_list_closes_it_and_long_fields_are_shortened():
+    long_current = [
+        _claim(f"rule {i} " + "x" * 9000, "services/billing", topic=f"topic {i}") for i in range(10)
+    ]
+    md = render_markdown(review([DECLINED, *long_current], REPROPOSAL))
+    # One field cannot use up the comment: each statement is cut, so all ten fit.
+    assert md.count(" [...]`") == 10 and "Report cut here" not in md
+    assert md.count("<details>") == md.count("</details>") == 1
+    # When the byte bound does cut inside the folded list, the list is closed first.
+    lowered = mod.MARKDOWN_MAX_BYTES
+    try:
+        mod.MARKDOWN_MAX_BYTES = len(md.encode("utf-8")) - 4000
+        cut = render_markdown(review([DECLINED, *long_current], REPROPOSAL))
+    finally:
+        mod.MARKDOWN_MAX_BYTES = lowered
+    assert cut.count("<details>") == cut.count("</details>") == 1
+    assert cut.index("</details>") < cut.index("Report cut here")
+    assert all(line.count("`") % 2 == 0 for line in cut.splitlines())
 
 
 def test_markdown_report_is_cut_before_github_rejects_it():
@@ -353,10 +386,11 @@ def _fake_gh(changed_files=2, api_lines=None, renamed=()):
             return "acme/billing\n"
         if cmd[:3] == ["gh", "api", "--paginate"]:
             assert cmd[3] == "repos/acme/billing/pulls/7/files"
+            assert cmd[-1].endswith("| @json")  # one JSON string per name, as jq prints it
             names = list(api_lines)
             for old, new in renamed:
                 names += [new, old]
-            return "".join(f"{n}\n" for n in names)
+            return "".join(f"{json.dumps(n, ensure_ascii=False)}\n" for n in names)
         raise AssertionError(cmd)
 
     return fake_run, seen
@@ -376,6 +410,11 @@ def test_github_change_reads_every_file_through_the_paginated_files_endpoint(mon
     change = mod.github_change(7)
     assert [cmd[:2] for cmd, _ in seen][1] == ["gh", "repo"]  # the slug comes from the checkout
     assert change.files == ["services/caf\u00e9 x.py", "b.py", "new name.py", "old name.py"]
+    # A name may hold any character; a line break or a NEL in one does not split it.
+    odd = ["a\nb.py", "c\u0085d.py", "e\u2028f.py"]
+    fake_run, _ = _fake_gh(changed_files=3, api_lines=odd)
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert mod.github_change(7, cwd=tmp_path).files == odd
 
 
 def test_github_change_refuses_what_github_cannot_list_in_full(monkeypatch):
@@ -606,10 +645,58 @@ def test_sync_comment_posts_once_then_rewrites_the_same_comment(monkeypatch, tmp
     assert edits[0][0][4] == "repos/acme/billing/issues/comments/41" and edits[0][1] == body
     assert not any(cmd[:3] == ["gh", "pr", "comment"] for cmd, _ in calls)
     assert not any(cmd[:3] == ["gh", "repo", "view"] for cmd, _ in calls)  # slug was given
-    # The same report again, as GitHub stores it (no trailing newline): nothing is sent.
-    calls = run([_page("github-actions[bot]", (41, body.rstrip(), False, "Bot", "github-actions"))])
+    # The same report again, as GitHub stores it: nothing is sent. A body that was sent
+    # with \r\n line ends (Windows) and gained a trailing newline is still the same.
+    stored = body.replace("\n", "\r\n") + "\r\n"
+    assert stored != body
+    calls = run([_page("github-actions[bot]", (41, stored, False, "Bot", "github-actions"))])
     assert sync_comment(7, report, "declined", "acme/billing") == "unchanged"
     assert [cmd[:3] for cmd, _ in calls] == [["gh", "api", "graphql"]]
+    # Two runs that started together each posted: both are brought to the current
+    # report, so neither is left describing an older state. No third is added.
+    calls = run([_page("github-actions[bot]", (41, body, False, "Bot", "github-actions"),
+                       (42, MARKED, False, "Bot", "github-actions"))])
+    assert sync_comment(7, report, "declined", "acme/billing") == "updated"
+    edits = [(cmd, stdin) for cmd, stdin in calls if "PATCH" in cmd]
+    assert [cmd[4] for cmd, _ in edits] == ["repos/acme/billing/issues/comments/42"]
+    assert not any(cmd[:3] == ["gh", "pr", "comment"] for cmd, _ in calls)
+    # The exact commands: `-F body=@-` reads the body from stdin (`-f` would send the
+    # literal "@-"), and the comment is posted from stdin too.
+    assert edits[0][0] == ["gh", "api", "--method", "PATCH",
+                           "repos/acme/billing/issues/comments/42", "-F", "body=@-", "--silent"]
+    assert posted[0][0][:6] == ["gh", "pr", "comment", "7", "--body-file", "-"]
+
+
+def test_a_comment_body_with_any_character_does_not_break_the_page_read(monkeypatch):
+    # gh prints one page per "\n"-ended line; a NEL or a line separator inside a body
+    # must not be taken for the end of a page.
+    noisy = "see\u0085this\u2028and that"
+    page = json.dumps({"viewer": "srijan", "comments": [
+        {"id": 1, "body": noisy, "own": False, "kind": "User", "login": "mallory"},
+        {"id": 2, "body": MARKED, "own": True, "kind": "User", "login": "srijan"},
+    ]}, ensure_ascii=False)
+    assert "\u0085" in page  # raw in the page, as gh can print it
+    fake_run, _ = _fake_comments([page])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert mod.own_comments(7, "acme/billing") == [(2, MARKED)]
+
+
+def test_run_sends_stdin_as_bytes_and_reads_output_with_plain_line_ends(monkeypatch):
+    seen = {}
+
+    class Done:
+        returncode = 0
+        stdout = b"a\r\nb\n"
+        stderr = b""
+
+    def fake_subprocess_run(cmd, **kwargs):
+        seen.update(kwargs)
+        return Done()
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
+    assert mod._run(["gh", "x"], stdin="line one\nline two\n") == "a\nb\n"
+    # Bytes, so no platform turns "\n" into "\r\n" on the way to GitHub.
+    assert seen["input"] == b"line one\nline two\n" and "text" not in seen
 
 
 def test_sync_comment_below_the_bar_stays_silent_or_clears_what_it_said(monkeypatch):
@@ -626,7 +713,7 @@ def test_sync_comment_below_the_bar_stays_silent_or_clears_what_it_said(monkeypa
     assert sync_comment(7, report, "declined", "acme/billing") == "cleared"
     sent = [stdin for cmd, stdin in calls if "PATCH" in cmd][0]
     assert sent == render_markdown(report, brief=True) and "rotate auth" not in sent
-    assert "None of it is declined work." in sent
+    assert "The report that was here earlier is out of date." in sent
     # `claims` is a lower bar: the same report is worth the full comment.
     fake_run, calls = _fake_comments(
         [_page("github-actions[bot]", (41, MARKED, False, "Bot", "github-actions"))])
