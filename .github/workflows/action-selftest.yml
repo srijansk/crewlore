@@ -69,12 +69,12 @@ jobs:
           if [ "$DECLINED" -gt "$CLAIMS" ] || [ "$FLAGGED" -gt "$DECLINED" ]; then
             echo "::error::the counts do not nest"; exit 1
           fi
+          # ...and under the declined one's, so there is always a comment to keep.
+          [ "$DECLINED" -ge 1 ] || { echo "::error::the declined fixture claim did not match"; exit 1; }
           if [ "$EXPECT_COMMENT" = "true" ]; then
-            case "$COMMENT" in posted|updated|unchanged|cleared|none) ;; *) echo "::error::comment was '$COMMENT'"; exit 1 ;; esac
             # Whatever the first run did, the second finds the pull request as it left it.
             case "$COMMENT:$AGAIN" in
-              none:none) ;;
-              posted:unchanged|updated:unchanged|unchanged:unchanged|cleared:unchanged) ;;
+              posted:unchanged|updated:unchanged|unchanged:unchanged) ;;
               *) echo "::error::the second run reported '$AGAIN' after '$COMMENT'"; exit 1 ;;
             esac
           else
@@ -84,8 +84,9 @@ jobs:
   documented-checkout:
     name: documented checkout
     # The workflow the docs give checks out the base branch, not the pull request. This
-    # runs the action from this pull request against the base branch's fixture book,
-    # which is missing until the book is merged: then the action must warn and pass.
+    # runs the action from this pull request against the base branch's fixture book.
+    # Until that book is merged the action must warn, report zeros and pass; once it
+    # is there, its claims must be found.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
@@ -117,3 +118,8 @@ jobs:
             case "$n" in ''|*[!0-9]*) echo "::error::not a count: '$n'"; exit 1 ;; esac
           done
           [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }
+          if [ -f base/tests/fixtures/action-book/.lore/config.yaml ]; then
+            [ "$CLAIMS" -ge 1 ] || { echo "::error::the base branch's book was not read"; exit 1; }
+          else
+            [ "$CLAIMS" -eq 0 ] || { echo "::error::claims without a book: $CLAIMS"; exit 1; }
+          fi

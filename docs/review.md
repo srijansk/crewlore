@@ -60,7 +60,7 @@ jobs:
 ```
 
 - `edited` is in the trigger list because the pull request's title and description are part of what is matched.
-- The checkout is the base branch at its current tip (`github.base_ref`), so a pull request is reviewed against the claims the team has now, including ones merged after it was opened, and cannot edit the claims that judge it. Only `.lore/` is read from the checkout. (`github.event.pull_request.base.sha` would not do: it is the base as it was when the pull request was opened, and does not move.)
+- The checkout is the base branch at its current tip (`github.base_ref`), so a pull request is reviewed against the claims the team has now, including ones merged after it was opened, and cannot edit the claims that judge it. Only `.lore/` is read from the checkout. (`github.event.pull_request.base.sha` would not do: it can sit many commits behind the base branch's tip.)
 - The `concurrency` group stops two runs for one pull request from overlapping.
 
 What the action finds never fails the build unless you ask it to: claims are evidence, not verdicts. The step fails only when the review cannot run at all: no Python 3.10 or newer, a pull request that cannot be read, or an input it does not understand. A checkout with no `.lore/` is a warning, not a failure, so the pull request that first adds the book and the workflow passes.
@@ -74,7 +74,7 @@ What the action finds never fails the build unless you ask it to: claims are evi
 | `github-token` | the workflow token | Reads the pull request and writes the comment. |
 | `python` | `python3` | A Python 3.10 or newer on the runner. |
 
-Outputs: `claims`, `declined` and `flagged` are counts; `comment` is what became of the comment (`posted`, `updated`, `unchanged`, `cleared`, `none`, `failed`, or `skipped` when the input is `never` or there was no `.lore/`). The Markdown report is written to the job summary whenever there is a `.lore/` to review against.
+Outputs: `claims`, `declined` and `flagged` are counts; `comment` is what became of the comment (`posted`, `updated`, `unchanged`, `cleared`, `none`, `failed`, or `skipped` when the input is `never` or there was no `.lore/`). The Markdown report is written to the job summary whenever the review ran.
 
 **How often it comments.** The default, `declined`, speaks whenever a declined claim's scope covers a changed file, whatever the change does; how often that is depends on how many declined claims the book holds and how wide their scopes are. `flagged` is the quieter setting: it speaks only when the pull request's own title and description read like the declined approach. One observation, not a rate: against this repository's example book for pydantic-ai (130 claims, 15 of them declined, compiled on 2026-10-09 from 24 pull-request threads), the 60 most recently opened of the pull requests open on that project on 2026-12-14 would have drawn a comment on 6 under `declined` and on 1 under `flagged`, and on reading, that one shared vocabulary with a declined claim without proposing it again. That is the lexical limit described under [How matching works](#how-matching-works).
 

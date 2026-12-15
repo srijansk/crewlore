@@ -102,7 +102,8 @@ def test_dependencies_are_installed_by_hash_and_are_the_locked_ones():
 
 
 def _review_step(tmp_path, *, comment="declined", strict="false", book="tests/fixtures/action-book",
-                 title="Tidy the docs", can_comment=False, pr="7", ref="", workspace=REPO_ROOT):
+                 title="Tidy the docs", can_comment=False, pr="7", ref="", workspace=REPO_ROOT,
+                 extra_env=None):
     """Run the review step's script as the runner would (`bash -e -o pipefail`), with a
     stand-in `gh` that serves one pull request touching `action.yml`."""
     stub = tmp_path / "bin"
@@ -134,6 +135,7 @@ esac
         "GITHUB_REPOSITORY": "acme/billing", "GITHUB_REF": ref,
         "CREWLORE_VENV_PYTHON": sys.executable, "CREWLORE_PR": pr, "CREWLORE_PATH": book,
         "CREWLORE_COMMENT": comment, "CREWLORE_FAIL_ON_FLAGGED": strict,
+        **(extra_env or {}),
     }
     done = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script)],
@@ -164,10 +166,10 @@ def test_a_read_only_token_warns_and_does_not_fail_the_step(tmp_path):
 
 @needs_bash
 def test_nothing_in_the_checkout_is_imported_or_run(tmp_path):
-    """The step starts in the checked-out repository. Files there named like the
-    modules the action uses, and like the programs it calls, must be left alone. Either
-    protection alone (isolated Python, leaving the checkout) keeps this passing; the
-    test above holds each in place, and this one fails only if both are gone."""
+    """The step starts in the checked-out repository, and a job may well put that
+    checkout on PYTHONPATH. Files there named like the modules the action uses must not
+    be imported: without `-I` this fails. (Leaving the checkout before Python starts is
+    the second protection; the test above pins it in the script's text.)"""
     workspace = tmp_path / "checkout"
     shutil.copytree(FIXTURE, workspace / "book")
     marker = tmp_path / "ran"
@@ -182,7 +184,8 @@ def test_nothing_in_the_checkout_is_imported_or_run(tmp_path):
         fake = workspace / program
         fake.write_text(f"#!/bin/bash\necho {program} >> {str(marker)!r}\n", encoding="utf-8")
         fake.chmod(0o755)
-    done, outputs, _ = _review_step(tmp_path, book="book", workspace=workspace, can_comment=True)
+    done, outputs, _ = _review_step(tmp_path, book="book", workspace=workspace, can_comment=True,
+                                    extra_env={"PYTHONPATH": str(workspace)})
     assert done.returncode == 0, done.stdout + done.stderr
     assert outputs == {"claims": "2", "declined": "1", "flagged": "0", "comment": "posted"}
     assert not marker.exists(), marker.read_text()
@@ -271,6 +274,7 @@ def test_the_self_test_fixture_is_a_store_the_review_can_read():
     triggers = yaml.safe_load(SELFTEST.read_text(encoding="utf-8"))[True]["pull_request"]["paths"]
     for path in triggers:
         change = Change(label="x", title="t", body="", files=[path.replace("/**", "/x")])
-        assert review(claims, change).matches, f"no fixture claim covers {path}"
-    on_action = review(claims, Change(label="x", title="t", body="", files=["action.yml"]))
-    assert len(on_action.declined) == 1
+        report = review(claims, change)
+        assert report.matches, f"no fixture claim covers {path}"
+        # The declined claim too: it is what gives every self-test run a comment to keep.
+        assert len(report.declined) == 1, f"the declined fixture claim does not cover {path}"

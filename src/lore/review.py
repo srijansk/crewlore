@@ -475,8 +475,9 @@ def sync_comment(
         post_comment(number, body, slug, cwd)
         # Nothing can lock a pull request between the look and the post, so two runs
         # that started together may both have posted. Look again and keep the oldest:
-        # whichever run posted second sees both. The one kept may be the other run's,
-        # so it is brought to this report.
+        # whichever run posted second sees both. When this run still sees both, the one
+        # kept may be the other run's, so it is brought to this report. (If the other run
+        # already removed this run's comment, its report stands until the next run.)
         try:
             found = own_comments(number, slug, cwd)
             _keep_the_oldest(found, slug, cwd)
