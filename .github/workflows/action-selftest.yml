@@ -80,3 +80,40 @@ jobs:
           else
             [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }
           fi
+
+  documented-checkout:
+    name: documented checkout
+    # The workflow the docs give checks out the base branch, not the pull request. This
+    # runs the action from this pull request against the base branch's fixture book,
+    # which is missing until the book is merged: then the action must warn and pass.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+
+      - name: Review against the base branch's book
+        id: review
+        uses: ./
+        with:
+          path: base/tests/fixtures/action-book
+          comment: never
+
+      - name: Check what the action reported
+        shell: bash
+        env:
+          CLAIMS: ${{ steps.review.outputs.claims }}
+          DECLINED: ${{ steps.review.outputs.declined }}
+          FLAGGED: ${{ steps.review.outputs.flagged }}
+          COMMENT: ${{ steps.review.outputs.comment }}
+        run: |
+          set -euo pipefail
+          echo "claims=$CLAIMS declined=$DECLINED flagged=$FLAGGED comment=$COMMENT"
+          for n in "$CLAIMS" "$DECLINED" "$FLAGGED"; do
+            case "$n" in ''|*[!0-9]*) echo "::error::not a count: '$n'"; exit 1 ;; esac
+          done
+          [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }

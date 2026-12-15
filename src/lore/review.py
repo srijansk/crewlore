@@ -471,12 +471,17 @@ def sync_comment(
     if not existing:
         if not due:
             return "none"
-        post_comment(number, render_markdown(report), slug, cwd)
+        body = render_markdown(report)
+        post_comment(number, body, slug, cwd)
         # Nothing can lock a pull request between the look and the post, so two runs
         # that started together may both have posted. Look again and keep the oldest:
-        # whichever run posted second sees both.
+        # whichever run posted second sees both. The one kept may be the other run's,
+        # so it is brought to this report.
         try:
-            _keep_the_oldest(own_comments(number, slug, cwd), slug, cwd)
+            found = own_comments(number, slug, cwd)
+            _keep_the_oldest(found, slug, cwd)
+            if len(found) > 1 and not _same_text(found[0][1], body):
+                edit_comment(found[0][0], body, slug, cwd)
         except ChangeError:
             pass  # the comment is posted; the next run tidies up
         return "posted"
@@ -650,7 +655,9 @@ def render_markdown(report: Report, *, brief: bool = False) -> str:
         cut = text.encode("utf-8")[:MARKDOWN_MAX_BYTES].decode("utf-8", "ignore")
         cut = cut.rsplit("\n", 1)[0]
         # A cut inside the folded list would leave it open and fold the notice away.
-        closing = "\n\n</details>" if cut.count("<details>") > cut.count("</details>") else ""
+        rows = cut.split("\n")  # the report's own tags sit at the start of a line
+        opened = sum(row.startswith("<details>") for row in rows)
+        closing = "\n\n</details>" if opened > rows.count("</details>") else ""
         text = f"{cut}{closing}\n\n{_CUT}"
     return text
 

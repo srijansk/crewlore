@@ -47,7 +47,7 @@ permissions:
   contents: read
   pull-requests: write
 concurrency:
-  group: crewlore-review-${{ github.event.pull_request.number }}
+  group: crewlore-review-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   review:
@@ -55,12 +55,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.base_ref }}
       - uses: srijansk/crewlore@v0.6.0
 ```
 
 - `edited` is in the trigger list because the pull request's title and description are part of what is matched.
-- The checkout is the base branch's commit, so a pull request is reviewed against the claims the team already has, and cannot edit the claims that judge it. Only `.lore/` is read from the checkout.
+- The checkout is the base branch at its current tip (`github.base_ref`), so a pull request is reviewed against the claims the team has now, including ones merged after it was opened, and cannot edit the claims that judge it. Only `.lore/` is read from the checkout. (`github.event.pull_request.base.sha` would not do: it is the base as it was when the pull request was opened, and does not move.)
 - The `concurrency` group stops two runs for one pull request from overlapping.
 
 What the action finds never fails the build unless you ask it to: claims are evidence, not verdicts. The step fails only when the review cannot run at all: no Python 3.10 or newer, a pull request that cannot be read, or an input it does not understand. A checkout with no `.lore/` is a warning, not a failure, so the pull request that first adds the book and the workflow passes.
@@ -74,17 +74,17 @@ What the action finds never fails the build unless you ask it to: claims are evi
 | `github-token` | the workflow token | Reads the pull request and writes the comment. |
 | `python` | `python3` | A Python 3.10 or newer on the runner. |
 
-Outputs: `claims`, `declined` and `flagged` are counts; `comment` is what became of the comment (`posted`, `updated`, `unchanged`, `cleared`, `none`, `failed`, or `skipped` when the input is `never` or there was no `.lore/`). The Markdown report is always written to the job summary.
+Outputs: `claims`, `declined` and `flagged` are counts; `comment` is what became of the comment (`posted`, `updated`, `unchanged`, `cleared`, `none`, `failed`, or `skipped` when the input is `never` or there was no `.lore/`). The Markdown report is written to the job summary whenever there is a `.lore/` to review against.
 
-**How often it comments.** The default, `declined`, speaks whenever a declined claim's scope covers a changed file, whatever the change does; how often that is depends on how many declined claims the book holds and how wide their scopes are. `flagged` is the quieter setting: it speaks only when the pull request's own title and description read like the declined approach. One observation, not a rate: against this repository's example book for pydantic-ai (130 claims, 15 of them declined, compiled on 2026-10-09 from 24 pull-request threads), the 60 pull requests open on that project on 2026-12-14 would have drawn a comment on 6 under `declined` and on 1 under `flagged`, and on reading, that one shared vocabulary with a declined claim without proposing it again. That is the lexical limit described under [How matching works](#how-matching-works).
+**How often it comments.** The default, `declined`, speaks whenever a declined claim's scope covers a changed file, whatever the change does; how often that is depends on how many declined claims the book holds and how wide their scopes are. `flagged` is the quieter setting: it speaks only when the pull request's own title and description read like the declined approach. One observation, not a rate: against this repository's example book for pydantic-ai (130 claims, 15 of them declined, compiled on 2026-10-09 from 24 pull-request threads), the 60 most recently opened of the pull requests open on that project on 2026-12-14 would have drawn a comment on 6 under `declined` and on 1 under `flagged`, and on reading, that one shared vocabulary with a declined claim without proposing it again. That is the lexical limit described under [How matching works](#how-matching-works).
 
-**What it does on the runner.** It builds a private virtual environment under the runner's temp directory, installs its Python dependencies there from PyPI as wheels pinned by hash to the versions the release was locked to (`action-requirements.txt`; nothing is built from source, and no model SDK is installed), and runs `lore review` from the action's own pinned checkout. Python runs isolated and from the temp directory, so no file in your repository is imported or run, whatever it is named; `.lore/claims/claims.jsonl` is read as data. The job's own Python and `PATH` are left as they were, and no other action runs inside it. No model is called. The only thing it writes outside the runner is the comment; it reads the pull request's title, description and file names through the GitHub API.
+**What it does on the runner.** It builds a private virtual environment under the runner's temp directory, installs its Python dependencies there from PyPI as wheels pinned by hash to the versions the release was locked to (`action-requirements.txt`; nothing is built from source, and no model SDK is installed), and runs `lore review` from the action's own pinned checkout. Python runs isolated and from the temp directory, so no file in your repository is imported or run, whatever it is named; `.lore/claims/claims.jsonl` is read as data. The job's own Python and `PATH` are left as they were, and no other action runs inside it. No model is called. The only thing it changes outside the runner is its own comment on the pull request (posted, rewritten, or removed when two runs raced and left a duplicate). Through the GitHub API it reads the pull request's title, description and file names, and the pull request's comments to find its own.
 
 **What it needs.** GitHub-hosted Linux, macOS and Windows runners have all of it. A self-hosted runner needs bash, Python 3.10 or newer with the `venv` module and pip, the `gh` CLI, and network access to PyPI and the GitHub API. It has not been tried on GitHub Enterprise Server. Private repositories work with the same permissions. GitHub does not run `pull_request` workflows on a pull request that has a merge conflict, so one is reviewed once the conflict is resolved. A run takes about 15 seconds on a GitHub-hosted Linux runner, and with `edited` in the trigger list each title or description edit starts one. To turn it off, delete the workflow file or set `comment: never`; a comment already posted stays until someone deletes it.
 
 **One comment per pull request.** If a repository holds more than one `.lore/`, give `comment` a value other than `never` in one job only; the others still write their report to the job summary. A claim's scope is matched against paths from the repository root, whatever `path` is.
 
-To review against the pull request's own merged view of `.lore/` instead of the base branch's, drop the `with: ref:` lines from the checkout step.
+To review against the pull request's own merged view of `.lore/` instead of the base branch's, drop the `with: ref:` lines from the checkout step. That holds under the `pull_request` event only; under `pull_request_target` a checkout with no `ref` is the default branch.
 
 ### Pull requests from forks
 
@@ -100,10 +100,10 @@ on:
 
 Leave the rest of the workflow as it is. Two things to know first:
 
-- **Public repositories block this event by default.** GitHub's default Actions policy blocks `pull_request_target` in public repositories (enforced from 2 December 2026); an admin has to add an event policy that allows it. See GitHub's [Securely using `pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target).
-- **The workflow file comes from the default branch,** so a change to it takes effect only once merged there. The checkout step above still pins the pull request's base commit, which is the base repository's own code.
+- **Public repositories block this event by default.** GitHub's default Actions policy blocks `pull_request_target` in public repositories (its documentation gives 2 December 2026 as the date enforcement begins); an admin has to add an event policy that allows it. See GitHub's [Securely using `pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target).
+- **The workflow file comes from the default branch,** so a change to it takes effect only once merged there. The checkout step above still names the pull request's base branch, which is the base repository's own code.
 
-Why this action is safe under that event: it reads the pull request's title, description and file names through the API as text to match, the checkout it reads `.lore/` from is the base repository's commit, and it never imports or runs a file from the checkout. The usual warning still applies to everything else in the job: do not add steps that check out or run the pull request's code in a workflow triggered this way.
+Why this action is safe under that event: it reads the pull request's title, description and file names through the API as text to match, the checkout it reads `.lore/` from is the base repository's own branch, and it never imports or runs a file from the checkout. The usual warning still applies to everything else in the job: do not add steps that check out or run the pull request's code in a workflow triggered this way.
 
 The fork paths are covered by tests that run the action's script with a read-only stand-in for `gh`; they have not been exercised on a live fork pull request.
 

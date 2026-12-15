@@ -703,6 +703,16 @@ def test_runs_that_raced_end_with_one_comment_the_oldest(monkeypatch):
     assert _deleted(calls) == ["51"]  # never 49: someone else's, whatever it says
     assert calls[-1][0] == ["gh", "api", "--method", "DELETE",
                             "repos/acme/billing/issues/comments/51", "--silent"]
+    assert not any("PATCH" in cmd for cmd, _ in calls)  # the one kept already says this
+    # The one kept is the other run's and says something else: it is brought to this
+    # run's report, so the comment that remains is never an older reading of the change.
+    other = [_page("github-actions[bot]", (50, MARKED, False, *ours), (51, body, False, *ours))]
+    fake_run, calls = _fake_comments([_page("github-actions[bot]")], after_post=other)
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert sync_comment(7, report, "declined", "acme/billing") == "posted"
+    assert _deleted(calls) == ["51"]
+    assert [(cmd[4], stdin) for cmd, stdin in calls if "PATCH" in cmd] == [
+        ("repos/acme/billing/issues/comments/50", body)]
     # The usual case, no race: the look after the post finds one comment and removes none.
     one = [_page("github-actions[bot]", (50, body, False, *ours))]
     fake_run, calls = _fake_comments([_page("github-actions[bot]")], after_post=one)

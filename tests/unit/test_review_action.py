@@ -87,7 +87,7 @@ def test_dependencies_are_installed_by_hash_and_are_the_locked_ones():
     assert all("==" in ln and ln.endswith("\\") for ln in pinned)  # each has its hashes
     assert {"typer", "rich", "pydantic", "pyyaml"} <= names
     # Reviewing calls no model, so no model SDK is installed.
-    assert not names & {"anthropic", "openai", "httpx"}
+    assert not [n for n in names if n.startswith(("anthropic", "openai", "httpx", "mcp"))]
     if shutil.which("uv") is None:
         pytest.skip("uv is needed to compare against uv.lock")
     exported = subprocess.run(
@@ -102,7 +102,7 @@ def test_dependencies_are_installed_by_hash_and_are_the_locked_ones():
 
 
 def _review_step(tmp_path, *, comment="declined", strict="false", book="tests/fixtures/action-book",
-                 title="Tidy the docs", can_comment=False, pr="7", ref=""):
+                 title="Tidy the docs", can_comment=False, pr="7", ref="", workspace=REPO_ROOT):
     """Run the review step's script as the runner would (`bash -e -o pipefail`), with a
     stand-in `gh` that serves one pull request touching `action.yml`."""
     stub = tmp_path / "bin"
@@ -129,7 +129,7 @@ esac
     (tmp_path / "output").unlink(missing_ok=True)
     env = {
         "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}",
-        "HOME": str(tmp_path), "RUNNER_TEMP": str(temp), "GITHUB_WORKSPACE": str(REPO_ROOT),
+        "HOME": str(tmp_path), "RUNNER_TEMP": str(temp), "GITHUB_WORKSPACE": str(workspace),
         "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
         "GITHUB_REPOSITORY": "acme/billing", "GITHUB_REF": ref,
         "CREWLORE_VENV_PYTHON": sys.executable, "CREWLORE_PR": pr, "CREWLORE_PATH": book,
@@ -137,7 +137,7 @@ esac
     }
     done = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script)],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+        cwd=workspace, env=env, capture_output=True, text=True, check=False,
     )
     outputs = dict(
         line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines()
@@ -160,6 +160,32 @@ def test_a_read_only_token_warns_and_does_not_fail_the_step(tmp_path):
     assert "::warning::crewlore could not write its comment" in done.stdout
     assert outputs == {"claims": "2", "declined": "1", "flagged": "0", "comment": "failed"}
     assert summary.startswith("<!-- crewlore-review -->") and "Declined in these files" in summary
+
+
+@needs_bash
+def test_nothing_in_the_checkout_is_imported_or_run(tmp_path):
+    """The step starts in the checked-out repository. Files there named like the
+    modules the action uses, and like the programs it calls, must be left alone. Either
+    protection alone (isolated Python, leaving the checkout) keeps this passing; the
+    test above holds each in place, and this one fails only if both are gone."""
+    workspace = tmp_path / "checkout"
+    shutil.copytree(FIXTURE, workspace / "book")
+    marker = tmp_path / "ran"
+    trap = f"open({str(marker)!r}, 'a').write(__name__ + '\\n')\n"
+    for module in ("json", "sitecustomize", "usercustomize", "yaml", "typer", "pydantic"):
+        (workspace / f"{module}.py").write_text(trap, encoding="utf-8")
+        (workspace / "book" / f"{module}.py").write_text(trap, encoding="utf-8")
+    (workspace / "lore").mkdir()
+    (workspace / "lore" / "__init__.py").write_text(trap, encoding="utf-8")
+    (workspace / "evil.pth").write_text(f"import sys; {trap}", encoding="utf-8")
+    for program in ("gh", "git", "python", "python3"):
+        fake = workspace / program
+        fake.write_text(f"#!/bin/bash\necho {program} >> {str(marker)!r}\n", encoding="utf-8")
+        fake.chmod(0o755)
+    done, outputs, _ = _review_step(tmp_path, book="book", workspace=workspace, can_comment=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert outputs == {"claims": "2", "declined": "1", "flagged": "0", "comment": "posted"}
+    assert not marker.exists(), marker.read_text()
 
 
 @needs_bash

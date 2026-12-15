@@ -113,7 +113,7 @@ permissions:
   contents: read
   pull-requests: write
 concurrency:
-  group: crewlore-review-${{ github.event.pull_request.number }}
+  group: crewlore-review-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   review:
@@ -121,7 +121,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}   # review against the claims the team already has
+          ref: ${{ github.base_ref }}   # the base branch: the claims the team already has
       - uses: srijansk/crewlore@v0.6.0
 ```
 
