@@ -28,7 +28,9 @@ if not (REPO_ROOT / "action.yml").is_file():
 ACTION = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
 REQUIREMENTS = REPO_ROOT / "action-requirements.txt"
 EXPRESSION = re.compile(r"\$\{\{.*?\}\}", re.S)
-PINNED = re.compile(r"srijansk/crewlore@(\S+)")
+# The ref ends on a letter or digit, so a pin followed by a backtick, a bracket or a
+# full stop is still read as the tag alone.
+PINNED = re.compile(r"srijansk/crewlore@([\w.\-]*\w)")
 FIXTURE = REPO_ROOT / "tests" / "fixtures" / "action-book"
 SELFTEST = REPO_ROOT / ".github" / "workflows" / "action-selftest.yml"
 
@@ -215,6 +217,12 @@ def test_the_comment_input_offers_every_bar_the_cli_takes_plus_never():
     assert re.search(r"\n\s*never\) set -- ;;", script)
     for word in (*COMMENT_WHEN, "never"):
         assert word in ACTION["inputs"]["comment"]["description"]
+
+
+def test_a_pin_is_read_without_the_punctuation_that_follows_it():
+    prose = ("`uses: srijansk/crewlore@v1.2.3`, or (srijansk/crewlore@v1.2.3). Also "
+             "srijansk/crewlore@v1.2.3-rc1\nand srijansk/crewlore@main.")
+    assert PINNED.findall(prose) == ["v1.2.3", "v1.2.3", "v1.2.3-rc1", "main"]
 
 
 def test_the_documented_workflow_pins_this_release():

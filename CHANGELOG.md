@@ -15,9 +15,9 @@
 
 ### Changed
 
-- **`lore review --comment` keeps one comment per pull request.** It used to add a comment on every run. The comment now opens with a hidden marker, and a later run rewrites the marked comment the same account wrote instead of adding another; someone else's comment is never rewritten, even one that copies the marker. When a push takes the change below the `--comment-when` bar, the earlier comment is rewritten to say its report is out of date.
+- **`lore review --comment` keeps one comment per pull request.** It used to add a comment on every run. The comment now opens with a hidden marker, and a later run rewrites the marked comment the same account wrote instead of adding another; someone else's comment is never rewritten, even one that copies the marker. Two runs that started together and both posted settle on the older comment: the newer one is removed. When a push takes the change below the `--comment-when` bar, the earlier comment is rewritten to say its report is out of date.
 - **The comment leads with declined work.** Declined claims that cover the changed files are listed with their alternative and a quoted source each, ten at most; current claims are folded under a summary line; a field longer than 1,500 characters is cut; the footer links to the project.
-- **A comment that cannot be written exits 6, not 1,** after the report is printed, so a script can tell a missing comment from a review that did not run. Exit 6 takes precedence over `--exit-code`'s 5.
+- **A comment that cannot be written exits 6, not 1,** after the report is printed, so a script can tell a missing comment from a review that did not run. With `--exit-code`, a flagged change is still exit 5.
 - **PyYAML is locked at 6.0.4,** the first release with wheels for Python 3.15.
 
 ### Fixed

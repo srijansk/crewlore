@@ -500,11 +500,14 @@ def review(
         typer.echo(render_text(report))
     if failure is not None:
         typer.echo(f"error: the comment was not written: {failure}", err=True)
-        raise typer.Exit(EXIT_COMMENT_FAILED)
-    if outcome is not None:
+    elif outcome is not None:
         typer.echo(f"{_COMMENT_OUTCOMES[outcome]} pull request #{number}", err=True)
+    # The gate the caller asked for comes first: a flagged change is exit 5 with
+    # `--exit-code` whether or not the comment could be written.
     if exit_code and report.flagged:
         raise typer.Exit(EXIT_FLAGGED)
+    if failure is not None:
+        raise typer.Exit(EXIT_COMMENT_FAILED)
 
 
 @app.command()

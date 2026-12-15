@@ -281,9 +281,7 @@ def github_change(number: int, repo_slug: str | None = None, cwd: Path | None = 
     where = ["--repo", repo_slug] if repo_slug else []
     fields = "title,body,baseRefName,headRefName,changedFiles"
     data = json.loads(_run(["gh", "pr", "view", str(number), "--json", fields, *where], cwd=cwd))
-    slug = repo_slug or _run(
-        ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], cwd=cwd
-    ).strip()
+    slug = _slug(repo_slug, cwd)
     listing = _run(
         [
             "gh", "api", "--paginate", f"repos/{slug}/pulls/{number}/files",
@@ -373,7 +371,7 @@ def own_comments(number: int, slug: str, cwd: Path | None = None) -> list[tuple[
     """The id and body of every review comment this account already wrote on the pull
     request, oldest first. There is normally one; two runs that started together can
     each have posted. Someone else's comment that copies the marker is never taken:
-    rewriting it would put this report under their name."""
+    rewriting or removing it would be acting on their words."""
     owner, _, name = slug.partition("/")
     if not owner or not name:
         raise ChangeError(f"not an OWNER/REPO name: {sanitize_line(slug)}")
@@ -400,7 +398,7 @@ def own_comments(number: int, slug: str, cwd: Path | None = None) -> list[tuple[
             body = str(comment.get("body") or "")
             if body.startswith(COMMENT_MARKER) and _wrote(comment, viewer):
                 found.append((int(comment["id"]), body))
-    return found
+    return sorted(found)
 
 
 def own_comment(number: int, slug: str, cwd: Path | None = None) -> tuple[int, str] | None:
@@ -423,6 +421,25 @@ def edit_comment(comment_id: int, body: str, slug: str, cwd: Path | None = None)
         ],
         cwd=cwd, stdin=body,
     )
+
+
+def delete_comment(comment_id: int, slug: str, cwd: Path | None = None) -> None:
+    _run(
+        ["gh", "api", "--method", "DELETE", f"repos/{slug}/issues/comments/{comment_id}",
+         "--silent"],
+        cwd=cwd,
+    )
+
+
+def _keep_the_oldest(found: list[tuple[int, str]], slug: str, cwd: Path | None) -> None:
+    """Remove every review comment of this account but the oldest. Runs that raced each
+    see the same oldest comment, so they agree on which one stays; a comment another run
+    already removed, or one that cannot be removed, is left for the next run."""
+    for comment_id, _ in found[1:]:
+        try:
+            delete_comment(comment_id, slug, cwd)
+        except ChangeError:
+            continue
 
 
 def worth_comment(report: Report, when: str) -> bool:
@@ -455,15 +472,20 @@ def sync_comment(
         if not due:
             return "none"
         post_comment(number, render_markdown(report), slug, cwd)
+        # Nothing can lock a pull request between the look and the post, so two runs
+        # that started together may both have posted. Look again and keep the oldest:
+        # whichever run posted second sees both.
+        try:
+            _keep_the_oldest(own_comments(number, slug, cwd), slug, cwd)
+        except ChangeError:
+            pass  # the comment is posted; the next run tidies up
         return "posted"
+    _keep_the_oldest(existing, slug, cwd)
+    comment_id, current = existing[0]
     body = render_markdown(report, brief=not due)
-    # More than one only when two runs raced; each is brought to the same text, so
-    # none is left describing an older state of the change.
-    stale = [comment_id for comment_id, current in existing if not _same_text(current, body)]
-    for comment_id in stale:
-        edit_comment(comment_id, body, slug, cwd)
-    if not stale:
+    if _same_text(current, body):
         return "unchanged"
+    edit_comment(comment_id, body, slug, cwd)
     return "updated" if due else "cleared"
 
 
