@@ -488,10 +488,15 @@ def test_cli_a_comment_that_cannot_be_written_keeps_the_report_and_exits_6(tmp_p
     assert result.exit_code == 1 and "could not write" in result.stderr
 
 
-def test_python_dash_m_lore_runs_the_cli():
-    done = subprocess.run([sys.executable, "-m", "lore", "review", "--help"],
-                          capture_output=True, text=True, check=False)
-    assert done.returncode == 0 and "--comment-when" in done.stdout
+def test_python_dash_m_lore_runs_the_cli(tmp_path):
+    # A refusal rather than `--help`: help is drawn by rich, which colours and wraps it
+    # differently on a CI runner, and this only needs to show the module reaches the CLI.
+    done = subprocess.run(
+        [sys.executable, "-m", "lore", "review", "7", "--repo", str(tmp_path),
+         "--comment-when", "flagged"],
+        capture_output=True, text=True, check=False,
+    )
+    assert done.returncode == 2 and "--comment-when needs --comment" in done.stderr
 
 
 # --- the one comment a pull request keeps ---------------------------------------------------
