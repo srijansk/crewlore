@@ -1,0 +1,187 @@
+name: crewlore review
+description: >-
+  Comment on a pull request that changes files where the team tried something and
+  declined it, with the quote. No model call.
+author: Srijan Saket
+branding:
+  icon: book-open
+  color: purple
+
+inputs:
+  pull-request:
+    description: Pull request number. Defaults to the pull request that triggered the workflow.
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  path:
+    description: Directory that holds the .lore/ to review against. Defaults to the checkout root.
+    required: false
+    default: "."
+  comment:
+    description: >-
+      When to keep a comment on the pull request: declined (a declined claim covers a
+      changed file; the default), flagged (the change itself reads like declined work),
+      claims (any claim covers a changed file), always, or never (job summary only).
+      There is one comment per pull request, rewritten in place on later runs.
+    required: false
+    default: declined
+  fail-on-flagged:
+    description: >-
+      Set to true to fail the step when the change reads like declined work. Off by
+      default: claims are evidence, not verdicts.
+    required: false
+    default: "false"
+  github-token:
+    description: Token used to read the pull request and write the comment.
+    required: false
+    default: ${{ github.token }}
+  python:
+    description: >-
+      Python 3.10 or newer, used to build the action's own virtual environment. The
+      job's Python and PATH are left alone.
+    required: false
+    default: python3
+
+outputs:
+  claims:
+    description: Claims whose scope covers a changed file.
+    value: ${{ steps.review.outputs.claims }}
+  declined:
+    description: How many of those record work the team tried and declined.
+    value: ${{ steps.review.outputs.declined }}
+  flagged:
+    description: Declined claims the change itself reads like.
+    value: ${{ steps.review.outputs.flagged }}
+  comment:
+    description: >-
+      What became of the comment: posted, updated, unchanged, cleared, none, failed, or
+      skipped when the comment input is never.
+    value: ${{ steps.review.outputs.comment }}
+
+runs:
+  using: composite
+  steps:
+    # Every input reaches the scripts through the environment, never by being pasted
+    # into them, so nothing a pull request controls is ever read as shell. Python runs
+    # isolated (-I) and from the runner's temp directory, so no file in the checked-out
+    # repository is ever imported or run, whatever it is named.
+    - name: Install crewlore
+      id: install
+      shell: bash
+      env:
+        CREWLORE_PYTHON: ${{ inputs.python }}
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        py="$CREWLORE_PYTHON"
+        command -v "$py" >/dev/null 2>&1 || py=python
+        if ! "$py" -I -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+          echo "::error::crewlore needs Python 3.10 or newer; point the action's python input at one."
+          exit 1
+        fi
+        venv="${RUNNER_TEMP}/crewlore-venv"
+        "$py" -I -m venv "$venv"
+        if [ -x "$venv/bin/python" ]; then vpy="$venv/bin/python"; else vpy="$venv/Scripts/python.exe"; fi
+        # Dependencies: the exact wheels this release was locked to, checked by hash.
+        # Nothing is built from source, and no model SDK is installed.
+        "$vpy" -I -m pip install --quiet --disable-pip-version-check --no-input \
+          --require-hashes --only-binary :all: -r "$GITHUB_ACTION_PATH/action-requirements.txt"
+        # crewlore itself: the code at the ref the workflow pinned, read in place.
+        "$vpy" -I - "$GITHUB_ACTION_PATH" <<'PY'
+        import pathlib
+        import sys
+        import sysconfig
+
+        source = pathlib.Path(sys.argv[1]).resolve() / "src"
+        if not (source / "lore" / "__init__.py").is_file():
+            sys.exit(f"::error::no crewlore source at {source}")
+        site = pathlib.Path(sysconfig.get_paths()["purelib"])
+        (site / "crewlore-action.pth").write_text(f"{source}\n", encoding="utf-8")
+        PY
+        echo "python=$vpy" >> "$GITHUB_OUTPUT"
+
+    - name: Review the pull request against .lore/
+      id: review
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        CREWLORE_VENV_PYTHON: ${{ steps.install.outputs.python }}
+        CREWLORE_PR: ${{ inputs.pull-request }}
+        CREWLORE_PATH: ${{ inputs.path }}
+        CREWLORE_COMMENT: ${{ inputs.comment }}
+        CREWLORE_FAIL_ON_FLAGGED: ${{ inputs.fail-on-flagged }}
+      run: |
+        set -uo pipefail
+        pr="$CREWLORE_PR"
+        if [ -z "$pr" ]; then
+          # Not handed a number: a pull_request run still names it in its ref.
+          case "${GITHUB_REF:-}" in
+            refs/pull/*/merge|refs/pull/*/head) pr="${GITHUB_REF#refs/pull/}"; pr="${pr%%/*}" ;;
+          esac
+        fi
+        case "$pr" in
+          ''|*[!0-9]*)
+            echo "::error::crewlore review needs a pull request number: run it on pull_request or pull_request_target events, or set the pull-request input."
+            exit 1 ;;
+        esac
+        case "$CREWLORE_COMMENT" in
+          never) set -- ;;
+          flagged|declined|claims|always) set -- --comment --comment-when "$CREWLORE_COMMENT" ;;
+          *)
+            echo "::error::the comment input takes one of: declined, flagged, claims, always, never."
+            exit 1 ;;
+        esac
+        case "$CREWLORE_FAIL_ON_FLAGGED" in
+          true|True|TRUE) strict=1 ;;
+          false|False|FALSE|'') strict=0 ;;
+          *)
+            echo "::error::the fail-on-flagged input takes true or false."
+            exit 1 ;;
+        esac
+        book="$CREWLORE_PATH"
+        case "$book" in
+          /*|[A-Za-z]:*) ;;
+          *) book="${GITHUB_WORKSPACE}/${book}" ;;
+        esac
+        report="${RUNNER_TEMP}/crewlore-review.json"
+        cd "$RUNNER_TEMP"
+        if [ ! -f "$book/.lore/config.yaml" ]; then
+          # A repository that has not committed its book yet, or a base branch from
+          # before it had one: nothing to review against, which is not a failure.
+          echo "::warning::crewlore found no .lore/ in '$CREWLORE_PATH' of this checkout, so there was nothing to review against. Commit .lore/ (lore init, then lore compile or lore import-prs), or point the path input at the directory that holds it."
+          { echo "claims=0"; echo "declined=0"; echo "flagged=0"; echo "comment=skipped"; } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # The runner starts this script with errexit on, so the exit status is taken
+        # here: 6 means the review ran and only the comment could not be written.
+        rc=0
+        "$CREWLORE_VENV_PYTHON" -I -X utf8 -m lore review "$pr" \
+          --repo "$book" --github "$GITHUB_REPOSITORY" \
+          --json --markdown-file "$GITHUB_STEP_SUMMARY" "$@" > "$report" || rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 6 ]; then
+          echo "::error::crewlore review could not run (exit $rc); the log above says why."
+          exit 1
+        fi
+        if [ "$rc" -eq 6 ]; then
+          echo "::warning::crewlore could not write its comment; the report is in the job summary. On a pull request from a fork the pull_request event's token is read-only: see https://github.com/srijansk/crewlore/blob/main/docs/review.md#pull-requests-from-forks"
+        fi
+        verdict=0
+        "$CREWLORE_VENV_PYTHON" -I -X utf8 - "$report" "$GITHUB_OUTPUT" "$strict" <<'PY' || verdict=$?
+        import json
+        import sys
+
+        report_path, output_path, strict = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+        with open(report_path, encoding="utf-8") as handle:
+            report = json.load(handle)
+        counts = {name: int(report["counts"][name]) for name in ("claims", "declined", "flagged")}
+        with open(output_path, "a", encoding="utf-8", newline="\n") as out:
+            for name, count in counts.items():
+                out.write(f"{name}={count}\n")
+            out.write(f"comment={report.get('comment', 'skipped')}\n")
+        if strict and counts["flagged"]:
+            print(
+                f"::error::this change reads like {counts['flagged']} approach(es) the team "
+                "tried and declined; the job summary quotes the source."
+            )
+            sys.exit(10)
+        PY
+        [ "$verdict" -eq 0 ] || exit 1

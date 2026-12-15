@@ -273,6 +273,16 @@ EXIT_AMBIGUOUS = 3
 EXIT_NO_MATCH = 4
 # `lore review --exit-code`: a declined approach is flagged in the change.
 EXIT_FLAGGED = 5
+# The review ran and its report was printed; only the pull-request comment failed (a
+# read-only token on a fork's pull request, say). Distinct so CI can warn, not fail.
+EXIT_COMMENT_FAILED = 6
+_COMMENT_OUTCOMES = {
+    "posted": "comment posted on",
+    "updated": "comment updated on",
+    "unchanged": "comment already current on",
+    "cleared": "nothing to raise now; earlier comment rewritten on",
+    "none": "nothing to raise; no comment on",
+}
 
 
 def _open_store(repo: Path) -> LoreStore:
@@ -384,6 +394,14 @@ def explain(
         raise typer.Exit(EXIT_NO_MATCH)
 
 
+MarkdownFileOpt = typer.Option(
+    None,
+    "--markdown-file",
+    metavar="PATH",
+    help="Also append the Markdown report to PATH (a CI job summary, say).",
+)
+
+
 @app.command()
 def review(
     number: int | None = typer.Argument(
@@ -401,8 +419,24 @@ def review(
         help="The pull request's repository, if not this one.",
     ),
     comment: bool = typer.Option(
-        False, "--comment", help="Also post the Markdown report as a comment on the pull request."
+        False,
+        "--comment",
+        help=(
+            "Also keep the Markdown report as one comment on the pull request: posted the "
+            "first time, rewritten in place after that."
+        ),
     ),
+    comment_when: str | None = typer.Option(
+        None,
+        "--comment-when",
+        metavar="WHEN",
+        help=(
+            "With --comment, what must be in scope before a comment is written: always "
+            "(default), claims, declined or flagged. Below the bar, an earlier comment is "
+            "rewritten to say so and no new one is posted."
+        ),
+    ),
+    markdown_file: Path | None = MarkdownFileOpt,
     json_out: bool = JsonOpt,
     exit_code: bool = typer.Option(
         False, "--exit-code", help="Exit 5 when a declined approach is flagged, instead of 0."
@@ -410,18 +444,25 @@ def review(
 ):
     """Check a change's files against the claims that cover them; flag declined work."""
     from lore.review import (
+        COMMENT_WHEN,
         ChangeError,
         github_change,
         local_change,
-        post_comment,
         render_markdown,
         render_text,
+        sync_comment,
         to_json,
     )
     from lore.review import review as review_change
 
     if comment and number is None:
         typer.echo("error: --comment needs a pull request number", err=True)
+        raise typer.Exit(2)
+    if comment_when is not None and not comment:
+        typer.echo("error: --comment-when needs --comment", err=True)
+        raise typer.Exit(2)
+    if comment_when is not None and comment_when not in COMMENT_WHEN:
+        typer.echo(f"error: --comment-when takes one of: {', '.join(COMMENT_WHEN)}", err=True)
         raise typer.Exit(2)
     store = _open_store(repo)
     try:
@@ -435,19 +476,38 @@ def review(
     if change.partial:
         typer.echo(f"note: {change.label}; commits were not reviewed", err=True)
     report = review_change(store.load_claims(), change)
-    if json_out:
-        typer.echo(json.dumps(to_json(report), indent=2))
-    else:
-        typer.echo(render_text(report))
+    if markdown_file is not None:
+        try:
+            with markdown_file.open("a", encoding="utf-8") as out:
+                out.write(render_markdown(report) + "\n")
+        except OSError as exc:
+            typer.echo(f"error: could not write {markdown_file}: {exc.strerror}", err=True)
+            raise typer.Exit(1) from exc
+    # The comment comes before the report is printed so the JSON can say what became of
+    # it; a comment that could not be written does not cost the reader the report.
+    outcome, failure = None, None
     if comment:
         try:
-            post_comment(number, render_markdown(report), github, cwd=repo)
+            outcome = sync_comment(number, report, comment_when or "always", github, cwd=repo)
         except ChangeError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(1) from exc
-        typer.echo(f"comment posted on pull request #{number}", err=True)
+            outcome, failure = "failed", exc
+    if json_out:
+        payload = to_json(report)
+        if outcome is not None:
+            payload["comment"] = outcome
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(render_text(report))
+    if failure is not None:
+        typer.echo(f"error: the comment was not written: {failure}", err=True)
+    elif outcome is not None:
+        typer.echo(f"{_COMMENT_OUTCOMES[outcome]} pull request #{number}", err=True)
+    # The gate the caller asked for comes first: a flagged change is exit 5 with
+    # `--exit-code` whether or not the comment could be written.
     if exit_code and report.flagged:
         raise typer.Exit(EXIT_FLAGGED)
+    if failure is not None:
+        raise typer.Exit(EXIT_COMMENT_FAILED)
 
 
 @app.command()

@@ -1,0 +1,9 @@
+model:
+  provider: anthropic
+  name: claude-sonnet-5-5
+capture:
+  transcripts: auto
+  settle_minutes: 10
+compile:
+  watch_interval_seconds: 300
+  max_unused_days: 30

@@ -1,0 +1,125 @@
+name: action self-test
+
+# Runs the review action from this checkout against a small fixture book, so the whole
+# path (private virtual environment, reading the pull request, the one comment that is
+# rewritten in place) is exercised on GitHub's runners and with GitHub's own token.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - action.yml
+      - action-requirements.txt
+      - src/lore/review.py
+      - src/lore/cli.py
+      - tests/fixtures/action-book/**
+      - .github/workflows/action-selftest.yml
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  selftest:
+    name: selftest (${{ matrix.os }})
+    # A fork's token is read-only and the action would run the fork's copy of itself.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Review this pull request against the fixture book
+        id: review
+        uses: ./
+        with:
+          path: tests/fixtures/action-book
+          # One runner keeps the comment; the others prove the install and the review.
+          comment: ${{ matrix.os == 'ubuntu-latest' && 'declined' || 'never' }}
+
+      # The same review again in the same job: the comment the first run left must be
+      # found and left as it is, never joined by a second.
+      - name: Review it a second time
+        id: again
+        if: matrix.os == 'ubuntu-latest'
+        uses: ./
+        with:
+          path: tests/fixtures/action-book
+          comment: declined
+
+      - name: Check what the action reported
+        shell: bash
+        env:
+          CLAIMS: ${{ steps.review.outputs.claims }}
+          DECLINED: ${{ steps.review.outputs.declined }}
+          FLAGGED: ${{ steps.review.outputs.flagged }}
+          COMMENT: ${{ steps.review.outputs.comment }}
+          AGAIN: ${{ steps.again.outputs.comment }}
+          EXPECT_COMMENT: ${{ matrix.os == 'ubuntu-latest' }}
+        run: |
+          set -euo pipefail
+          echo "claims=$CLAIMS declined=$DECLINED flagged=$FLAGGED comment=$COMMENT again=$AGAIN"
+          for n in "$CLAIMS" "$DECLINED" "$FLAGGED"; do
+            case "$n" in ''|*[!0-9]*) echo "::error::not a count: '$n'"; exit 1 ;; esac
+          done
+          # Every path that triggers this workflow sits under a fixture claim's scope.
+          [ "$CLAIMS" -ge 1 ] || { echo "::error::no fixture claim matched"; exit 1; }
+          if [ "$DECLINED" -gt "$CLAIMS" ] || [ "$FLAGGED" -gt "$DECLINED" ]; then
+            echo "::error::the counts do not nest"; exit 1
+          fi
+          # ...and under the declined one's, so there is always a comment to keep.
+          [ "$DECLINED" -ge 1 ] || { echo "::error::the declined fixture claim did not match"; exit 1; }
+          if [ "$EXPECT_COMMENT" = "true" ]; then
+            # Whatever the first run did, the second finds the pull request as it left it.
+            case "$COMMENT:$AGAIN" in
+              posted:unchanged|updated:unchanged|unchanged:unchanged) ;;
+              *) echo "::error::the second run reported '$AGAIN' after '$COMMENT'"; exit 1 ;;
+            esac
+          else
+            [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }
+          fi
+
+  documented-checkout:
+    name: documented checkout
+    # The workflow the docs give checks out the base branch, not the pull request. This
+    # runs the action from this pull request against the base branch's fixture book.
+    # Until that book is merged the action must warn, report zeros and pass; once it
+    # is there, its claims must be found.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+
+      - name: Review against the base branch's book
+        id: review
+        uses: ./
+        with:
+          path: base/tests/fixtures/action-book
+          comment: never
+
+      - name: Check what the action reported
+        shell: bash
+        env:
+          CLAIMS: ${{ steps.review.outputs.claims }}
+          DECLINED: ${{ steps.review.outputs.declined }}
+          FLAGGED: ${{ steps.review.outputs.flagged }}
+          COMMENT: ${{ steps.review.outputs.comment }}
+        run: |
+          set -euo pipefail
+          echo "claims=$CLAIMS declined=$DECLINED flagged=$FLAGGED comment=$COMMENT"
+          for n in "$CLAIMS" "$DECLINED" "$FLAGGED"; do
+            case "$n" in ''|*[!0-9]*) echo "::error::not a count: '$n'"; exit 1 ;; esac
+          done
+          [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }
+          if [ -f base/tests/fixtures/action-book/.lore/config.yaml ]; then
+            [ "$CLAIMS" -ge 1 ] || { echo "::error::the base branch's book was not read"; exit 1; }
+          else
+            [ "$CLAIMS" -eq 0 ] || { echo "::error::claims without a book: $CLAIMS"; exit 1; }
+          fi
