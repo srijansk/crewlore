@@ -1,0 +1,62 @@
+name: action self-test
+
+# Runs the review action from this checkout against a small fixture book, so the whole
+# path (private virtual environment, reading the pull request, the one comment that is
+# rewritten in place) is exercised on GitHub's runners and with GitHub's own token.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - action.yml
+      - src/lore/review.py
+      - src/lore/cli.py
+      - tests/fixtures/action-book/**
+      - .github/workflows/action-selftest.yml
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  selftest:
+    name: selftest (${{ matrix.os }})
+    # A fork's token is read-only and the action would run the fork's copy of itself.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Review this pull request against the fixture book
+        id: review
+        uses: ./
+        with:
+          path: tests/fixtures/action-book
+          # One runner keeps the comment; the others prove the install and the review.
+          comment: ${{ matrix.os == 'ubuntu-latest' && 'declined' || 'never' }}
+
+      - name: Check what the action reported
+        shell: bash
+        env:
+          CLAIMS: ${{ steps.review.outputs.claims }}
+          DECLINED: ${{ steps.review.outputs.declined }}
+          FLAGGED: ${{ steps.review.outputs.flagged }}
+          COMMENT: ${{ steps.review.outputs.comment }}
+          EXPECT_COMMENT: ${{ matrix.os == 'ubuntu-latest' }}
+        run: |
+          set -euo pipefail
+          echo "claims=$CLAIMS declined=$DECLINED flagged=$FLAGGED comment=$COMMENT"
+          for n in "$CLAIMS" "$DECLINED" "$FLAGGED"; do
+            case "$n" in ''|*[!0-9]*) echo "::error::not a count: '$n'"; exit 1 ;; esac
+          done
+          # Every path that triggers this workflow sits under a fixture claim's scope.
+          [ "$CLAIMS" -ge 1 ] || { echo "::error::no fixture claim matched"; exit 1; }
+          [ "$DECLINED" -le "$CLAIMS" ] && [ "$FLAGGED" -le "$DECLINED" ]
+          if [ "$EXPECT_COMMENT" = "true" ]; then
+            case "$COMMENT" in posted|updated|unchanged|cleared|none) ;; *) echo "::error::comment was '$COMMENT'"; exit 1 ;; esac
+          else
+            [ "$COMMENT" = "skipped" ] || { echo "::error::comment was '$COMMENT'"; exit 1; }
+          fi

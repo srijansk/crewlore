@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 — 2026-12-14
+
+### Added
+
+- **A GitHub Action for `lore review`.** `uses: srijansk/crewlore@v0.6.0` in a pull-request workflow reviews the pull request against the repository's committed `.lore/` and keeps one comment on it when declined work covers a changed file, quoting the source. It calls no model and needs no key. The `comment` input sets the bar (`declined` by default, or `flagged`, `claims`, `always`, `never`), `fail-on-flagged` turns a flag into a failed step, and the outputs give the counts and what became of the comment. The action installs crewlore from its own pinned checkout into a private virtual environment, runs no other action inside it, and writes the report to the job summary. On a fork's pull request under the `pull_request` event it warns instead of failing; `docs/review.md` shows the `pull_request_target` form and why it is safe for this action. A self-test workflow runs the action on this repository's own pull requests, on Linux, macOS and Windows.
+- **`lore review --comment-when`** sets what must be in scope before a comment is written: `always`, `claims`, `declined` or `flagged`.
+- **`lore review --markdown-file PATH`** appends the Markdown report to a file, such as a CI job summary.
+- **`python -m lore`** runs the CLI without the console script on `PATH`.
+- **`lore review --json`** carries `counts` (claims, declined, flagged) and, with `--comment`, what became of the comment.
+
+### Changed
+
+- **`lore review --comment` keeps one comment per pull request.** It used to add a comment on every run. The comment now opens with a hidden marker, and a later run rewrites the marked comment the same account wrote instead of adding another; someone else's comment is never rewritten, even one that copies the marker. When a push takes the change below the `--comment-when` bar, the earlier comment is rewritten to one line saying so.
+- **The comment leads with declined work.** Declined claims that cover the changed files are listed with their alternative and a quoted source each, ten at most; current claims are folded under a summary line; the footer links to the project.
+- **A comment that cannot be written exits 6, not 1,** after the report is printed, so a script can tell a missing comment from a review that did not run.
+
 ## 0.5.3 — 2026-10-22
 
 ### Added

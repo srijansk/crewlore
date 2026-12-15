@@ -1,9 +1,11 @@
 """`lore review` matches a change's files to the claims whose scope covers them and
 flags a change that reads like an approach the team already declined; the Markdown it
-posts keeps model-written text inside code spans."""
+posts keeps model-written text inside code spans, and the pull request keeps one comment
+that later runs rewrite."""
 
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -21,7 +23,9 @@ from lore.review import (
     render_text,
     review,
     scope_covers,
+    sync_comment,
     to_json,
+    worth_comment,
 )
 from lore.schemas import Anchor, Claim, Provenance
 from lore.store import LoreStore
@@ -158,10 +162,14 @@ def test_markdown_report_keeps_model_text_in_code_spans_and_uses_no_table():
     assert "**Declined before.** `@octocat please merge [this](https://evil.example) 'now'`" in md
     assert "**Instead:** `see <img src=x onerror=alert(1)>`" in md
     assert "`s#1` (`@reviewer, human, member`)" in md  # the anchor and its author
+    assert md.splitlines()[0] == mod.COMMENT_MARKER  # how the next run finds this comment
+    assert "**This change reads like 1 approach the team tried and declined.**" in md
+    assert "<details><summary>2 current claims also cover these files</summary>" in md
     assert "- `decision` `services/billing`: `dedupe billing webhooks" in md
     piped_line = "- `decision` `services/billing`: `use 'a | b' to pipe @octocat [x](https://evil.example)`"
     assert piped_line in md
     assert "evidence, not verdicts" in md
+    assert md.splitlines()[-1].endswith(f"Posted by [crewlore]({mod.PROJECT_URL}).</sub>")
     assert code("") == "`(empty)`" and code(None) == "`(empty)`"
     # No table: GitHub splits table cells on `|` before it reads inline code.
     assert not any(line.startswith("|") for line in md.splitlines())
@@ -171,14 +179,66 @@ def test_markdown_report_keeps_model_text_in_code_spans_and_uses_no_table():
         if "octocat" in line:
             assert line.startswith(("> ", "- "))
             assert line.index("`") < line.index("octocat") < line.rindex("`")
+    # The only link is the project's own, in the footer.
+    assert md.count("](") == md.count("](https://evil.example)") + 1
+
+
+def test_markdown_report_lists_declined_work_apart_and_caps_each_list():
+    declined = [
+        _claim(f"GraphQL variant {i} for billing was tried and not adopted", "services/billing",
+               adoption="not_adopted", action=f"keep REST {i}")
+        for i in range(mod.MARKDOWN_DECLINED_LISTED + 3)
+    ]
+    current = [_claim(f"rule {i}", "services/billing")
+               for i in range(mod.MARKDOWN_CURRENT_LISTED + 1)]
+    change = Change(label="x", title="Fix webhook retry", body="",
+                    files=["services/billing/w.py"])
+    report = review(current + declined, change)
+    md = render_markdown(report)
+    lines = md.splitlines()
+    assert lines[3] == "The team tried and declined 13 things in the files this change touches."
+    assert "**Declined in these files**" in lines and "**Also declined" not in md
+    assert md.count("  - instead: `keep REST") == mod.MARKDOWN_DECLINED_LISTED
+    assert md.count("  - source: `s#1` (`@reviewer, human, member`): `GraphQL variant") == (
+        mod.MARKDOWN_DECLINED_LISTED)  # each declined claim quotes where it came from
+    assert "  - source:" not in md[md.index("<details>"):]  # current claims stay one line
+    assert "- and 3 more; `lore review` prints every one." in lines
+    assert "<details><summary>11 current claims also cover these files</summary>" in lines
+    assert "- and 1 more; `lore review` prints every one." in lines
+    # Declined work is above the fold; current practice is folded away under it.
+    assert lines.index("**Declined in these files**") < lines.index("</details>")
+    assert md.index("not adopted") < md.index("<details>")
+    one = render_markdown(review(current[:1], change))
+    assert "1 claim from the team's knowledge covers the files" in one
+    assert "<details><summary>1 current claim covers these files</summary>" in one
+    none = render_markdown(review([ELSEWHERE], change))
+    assert "Nothing in the team's knowledge covers the files this change touches." in none
+    assert "<details>" not in none
+
+
+def test_brief_markdown_keeps_the_marker_the_opening_line_and_the_footer_only():
+    report = review([CURRENT, DECLINED], REPROPOSAL)
+    brief = render_markdown(report, brief=True).splitlines()
+    assert brief[0] == mod.COMMENT_MARKER and brief[1] == "### crewlore review"
+    assert len(brief) == 6 and brief[-1].startswith("<sub>")
+    assert not any(line.startswith((">", "-", "<details")) for line in brief)
 
 
 def test_markdown_report_is_cut_before_github_rejects_it():
-    many = [_claim(f"claim {i} " + "\u00e9" * 400, "services/billing") for i in range(300)]
-    md = render_markdown(review(many, Change(label="x", title="t", body="",
-                                             files=["services/billing/a.py"])))
+    # Flagged claims are quoted with their anchors and are not capped by count, so the
+    # byte bound is what stops a comment GitHub would reject.
+    many = []
+    for i in range(60):
+        claim = _claim(f"Storing the idempotency key in Redis shard {i} was tried and not adopted",
+                       "services/billing", adoption="not_adopted", topic="idempotency key store")
+        claim.anchors[0].quote = "\u00e9" * 1000
+        many.append(claim)
+    report = review(many, REPROPOSAL)
+    assert len(report.flagged) == 60
+    md = render_markdown(report)
     assert len(md.encode("utf-8")) <= mod.MARKDOWN_MAX_BYTES + 200 and "Report cut here" in md
     assert all(line.count("`") % 2 == 0 for line in md.splitlines())  # cut on a line boundary
+    assert md.splitlines()[0] == mod.COMMENT_MARKER
 
 
 def test_json_report_carries_the_shared_claim_shape_plus_overlap_and_files():
@@ -192,6 +252,7 @@ def test_json_report_carries_the_shared_claim_shape_plus_overlap_and_files():
         "files": ["services/billing/webhook.py", "README.md"], "partial": False,
     }
     assert payload["uncovered_files"] == ["README.md"]
+    assert payload["counts"] == {"claims": 2, "declined": 1, "flagged": 1}
     assert {"statement", "adoption", "anchors", "authority"} <= set(payload["flagged"][0])
 
 
@@ -360,22 +421,212 @@ def _store(tmp_path):
 
 def test_cli_review_of_a_pull_request_prints_flags_and_posts_on_request(tmp_path, monkeypatch):
     _store(tmp_path)
-    posted = {}
+    synced = {}
+
+    def fake_sync(number, report, when, slug, cwd=None):
+        synced.update(n=number, when=when, slug=slug, cwd=cwd, flagged=len(report.flagged))
+        return "posted"
+
     monkeypatch.setattr("lore.review.github_change", lambda number, slug, cwd=None: REPROPOSAL)
-    monkeypatch.setattr(
-        "lore.review.post_comment",
-        lambda number, body, slug, cwd=None: posted.update(n=number, body=body, cwd=cwd),
-    )
+    monkeypatch.setattr("lore.review.sync_comment", fake_sync)
     result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path)])
     assert result.exit_code == 0, result.stdout
-    assert "!! declined before" in result.stdout and posted == {}
+    assert "!! declined before" in result.stdout and synced == {}
     result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path), "--exit-code"])
     assert result.exit_code == 5
     result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path), "--json", "--comment"])
     assert result.exit_code == 0, result.stdout
-    assert json.loads(result.stdout)["flagged"][0]["id"] == DECLINED.id
-    assert posted["n"] == 7 and "### crewlore review" in posted["body"]
-    assert posted["cwd"] == tmp_path and "comment posted" in result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["flagged"][0]["id"] == DECLINED.id and payload["comment"] == "posted"
+    assert synced == {"n": 7, "when": "always", "slug": None, "cwd": tmp_path, "flagged": 1}
+    assert "comment posted on pull request #7" in result.stderr
+    result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path), "--github", "acme/billing",
+                                 "--comment", "--comment-when", "declined"])
+    assert result.exit_code == 0 and synced["when"] == "declined"
+    assert synced["slug"] == "acme/billing"
+
+
+def test_cli_comment_options_are_checked_before_any_work(tmp_path, monkeypatch):
+    _store(tmp_path)
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("the change was read")
+
+    monkeypatch.setattr("lore.review.github_change", unreachable)
+    result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path),
+                                 "--comment-when", "flagged"])
+    assert result.exit_code == 2 and "--comment-when needs --comment" in result.stderr
+    result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path), "--comment",
+                                 "--comment-when", "sometimes"])
+    assert result.exit_code == 2
+    assert "takes one of: always, claims, declined, flagged" in result.stderr
+    assert result.stdout == ""
+
+
+def test_cli_a_comment_that_cannot_be_written_keeps_the_report_and_exits_6(tmp_path, monkeypatch):
+    _store(tmp_path)
+
+    def read_only(number, report, when, slug, cwd=None):
+        raise ChangeError("gh pr comment failed: Resource not accessible by integration")
+
+    monkeypatch.setattr("lore.review.github_change", lambda number, slug, cwd=None: REPROPOSAL)
+    monkeypatch.setattr("lore.review.sync_comment", read_only)
+    summary = tmp_path / "summary.md"
+    summary.write_text("earlier step\n", encoding="utf-8")
+    result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path), "--json", "--comment",
+                                 "--exit-code", "--markdown-file", str(summary)])
+    assert result.exit_code == 6  # not 5: the caller is told the comment is missing
+    payload = json.loads(result.stdout)
+    assert payload["comment"] == "failed" and payload["counts"]["flagged"] == 1
+    assert "the comment was not written" in result.stderr
+    assert "Resource not accessible by integration" in result.stderr
+    written = summary.read_text(encoding="utf-8")
+    assert written.startswith("earlier step\n" + mod.COMMENT_MARKER)  # appended, not replaced
+    assert "**Declined before.**" in written and written.endswith("</sub>\n")
+    result = runner.invoke(app, ["review", "7", "--repo", str(tmp_path),
+                                 "--markdown-file", str(tmp_path / "missing" / "x.md")])
+    assert result.exit_code == 1 and "could not write" in result.stderr
+
+
+def test_python_dash_m_lore_runs_the_cli():
+    done = subprocess.run([sys.executable, "-m", "lore", "review", "--help"],
+                          capture_output=True, text=True, check=False)
+    assert done.returncode == 0 and "--comment-when" in done.stdout
+
+
+# --- the one comment a pull request keeps ---------------------------------------------------
+
+
+def _page(viewer, *comments):
+    return json.dumps({"viewer": viewer, "comments": [
+        {"id": i, "body": body, "own": own, "kind": kind, "login": login}
+        for i, body, own, kind, login in comments
+    ]})
+
+
+def _fake_comments(pages, *, slug_lookup="acme/billing"):
+    calls = []
+
+    def fake_run(cmd, cwd=None, stdin=None):
+        calls.append((cmd, stdin))
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            assert "--paginate" in cmd and "number=7" in cmd
+            assert "owner=acme" in cmd and "name=billing" in cmd
+            return "\n".join(pages) + "\n"
+        if cmd[:3] == ["gh", "repo", "view"]:
+            return slug_lookup + "\n"
+        if cmd[:3] == ["gh", "pr", "comment"] or cmd[:4] == ["gh", "api", "--method", "PATCH"]:
+            return ""
+        raise AssertionError(cmd)
+
+    return fake_run, calls
+
+
+MARKED = mod.COMMENT_MARKER + "\n### crewlore review\n\nold report"
+
+
+def test_own_comment_is_the_marked_one_this_account_wrote(monkeypatch):
+    # A person's token: GitHub says which comment the viewer wrote.
+    fake_run, _ = _fake_comments([_page(
+        "srijan",
+        (1, MARKED, False, "User", "mallory"),  # the marker, copied by someone else
+        (2, "unrelated", True, "User", "srijan"),  # ours, but not a review comment
+        (3, MARKED, True, "User", "srijan"),
+    )])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert mod.own_comment(7, "acme/billing") == (3, MARKED)
+    # An app token: the viewer is `name[bot]`, the author is the Bot `name`. A person
+    # who holds the bare login is not the app.
+    fake_run, _ = _fake_comments([
+        _page("github-actions[bot]", (4, MARKED, False, "User", "github-actions")),
+        _page("github-actions[bot]", (5, "noise", False, "Bot", "github-actions"),
+              (6, MARKED, False, "Bot", "github-actions")),  # on the second page
+    ])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert mod.own_comment(7, "acme/billing") == (6, MARKED)
+    # A deleted author, another bot, and a marker that is not at the start: none is ours.
+    fake_run, _ = _fake_comments([_page(
+        "github-actions[bot]",
+        (7, MARKED, False, None, None),
+        (8, MARKED, False, "Bot", "dependabot"),
+        (9, "quoting " + MARKED, False, "Bot", "github-actions"),
+    )])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert mod.own_comment(7, "acme/billing") is None
+    with pytest.raises(ChangeError, match="not an OWNER/REPO name"):
+        mod.own_comment(7, "billing")
+    monkeypatch.setattr(mod, "_run", lambda cmd, cwd=None, stdin=None: "<html>502</html>\n")
+    with pytest.raises(ChangeError, match="could not be read"):
+        mod.own_comment(7, "acme/billing")
+
+
+def test_worth_comment_follows_the_bar():
+    flagged = review([CURRENT, DECLINED], REPROPOSAL)
+    quiet = Change(label="x", title="Fix webhook retry", body="", files=["services/billing/w.py"])
+    declined, current = review([CURRENT, DECLINED], quiet), review([CURRENT], quiet)
+    nothing = review([ELSEWHERE], quiet)
+    table = {
+        "always": [True, True, True, True],
+        "claims": [True, True, True, False],
+        "declined": [True, True, False, False],
+        "flagged": [True, False, False, False],
+    }
+    assert set(table) == set(mod.COMMENT_WHEN)
+    for when, expected in table.items():
+        got = [worth_comment(r, when) for r in (flagged, declined, current, nothing)]
+        assert got == expected, when
+    with pytest.raises(ValueError):
+        worth_comment(flagged, "sometimes")
+
+
+def test_sync_comment_posts_once_then_rewrites_the_same_comment(monkeypatch, tmp_path):
+    report = review([CURRENT, DECLINED], REPROPOSAL)
+    body = render_markdown(report)
+
+    def run(pages):
+        fake_run, calls = _fake_comments(pages)
+        monkeypatch.setattr(mod, "_run", fake_run)
+        return calls
+
+    # No comment yet: one is posted, with the slug looked up once from the checkout.
+    calls = run([_page("github-actions[bot]")])
+    assert sync_comment(7, report, "declined", cwd=tmp_path) == "posted"
+    posted = [(cmd, stdin) for cmd, stdin in calls if cmd[:3] == ["gh", "pr", "comment"]]
+    assert len(posted) == 1 and posted[0][1] == body
+    assert posted[0][0][-2:] == ["--repo", "acme/billing"]
+    # An older report is there: it is rewritten in place, never joined by a second one.
+    calls = run([_page("github-actions[bot]", (41, MARKED, False, "Bot", "github-actions"))])
+    assert sync_comment(7, report, "declined", "acme/billing") == "updated"
+    edits = [(cmd, stdin) for cmd, stdin in calls if "PATCH" in cmd]
+    assert edits[0][0][4] == "repos/acme/billing/issues/comments/41" and edits[0][1] == body
+    assert not any(cmd[:3] == ["gh", "pr", "comment"] for cmd, _ in calls)
+    assert not any(cmd[:3] == ["gh", "repo", "view"] for cmd, _ in calls)  # slug was given
+    # The same report again, as GitHub stores it (no trailing newline): nothing is sent.
+    calls = run([_page("github-actions[bot]", (41, body.rstrip(), False, "Bot", "github-actions"))])
+    assert sync_comment(7, report, "declined", "acme/billing") == "unchanged"
+    assert [cmd[:3] for cmd, _ in calls] == [["gh", "api", "graphql"]]
+
+
+def test_sync_comment_below_the_bar_stays_silent_or_clears_what_it_said(monkeypatch):
+    quiet = Change(label="x", title="Fix auth", body="", files=["services/auth/tokens.py"])
+    report = review([CURRENT, DECLINED, ELSEWHERE], quiet)  # one current claim, none declined
+    fake_run, calls = _fake_comments([_page("github-actions[bot]")])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert sync_comment(7, report, "declined", "acme/billing") == "none"
+    assert [cmd[:3] for cmd, _ in calls] == [["gh", "api", "graphql"]]  # nothing written
+    # A push took the declined work out of scope: the earlier comment says so, briefly.
+    fake_run, calls = _fake_comments(
+        [_page("github-actions[bot]", (41, MARKED, False, "Bot", "github-actions"))])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert sync_comment(7, report, "declined", "acme/billing") == "cleared"
+    sent = [stdin for cmd, stdin in calls if "PATCH" in cmd][0]
+    assert sent == render_markdown(report, brief=True) and "rotate auth" not in sent
+    assert "None of it is declined work." in sent
+    # `claims` is a lower bar: the same report is worth the full comment.
+    fake_run, calls = _fake_comments(
+        [_page("github-actions[bot]", (41, MARKED, False, "Bot", "github-actions"))])
+    monkeypatch.setattr(mod, "_run", fake_run)
+    assert sync_comment(7, report, "claims", "acme/billing") == "updated"
 
 
 def test_cli_review_of_the_local_branch_and_its_errors(tmp_path, monkeypatch):

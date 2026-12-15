@@ -6,6 +6,9 @@ first, and flag a change whose own description reads like an approach the team a
 tried and declined. The adoption field exists for exactly this moment: the point where
 someone is about to redo rejected work without knowing it was rejected.
 
+A pull-request comment is kept as one comment: it opens with a hidden marker, and the
+next run rewrites the comment this account wrote instead of adding another.
+
 No model is called. The change's title and description are other people's text: they
 are tokenised for overlap and never printed beyond a cleaned label (the JSON report
 carries the cleaned title), file names are cleaned before they are printed, and every
@@ -36,7 +39,8 @@ REPROPOSAL_MIN_SHARED_WORDS = 2
 _TEMPLATE_WORDS = frozenset(
     "tried adopted declined rejected reverted proposed merged instead".split()
 )
-# Anchors quoted per flagged claim in the Markdown report.
+# Anchors quoted per flagged claim in the Markdown report; a declined claim that is
+# listed without being flagged carries its first.
 MARKDOWN_ANCHORS = 2
 # Uncovered files named in the text report before "…".
 UNCOVERED_LISTED = 8
@@ -45,6 +49,18 @@ UNCOVERED_LISTED = 8
 MARKDOWN_MAX_BYTES = 60_000
 # GitHub's pull-request files endpoint lists at most this many files.
 GITHUB_FILES_CAP = 3000
+# Claims listed in the Markdown report below the flagged ones, declined and current
+# counted separately, before "and N more": a comment is read on a pull request, not
+# searched, and `lore review` prints the full list.
+MARKDOWN_DECLINED_LISTED = 10
+MARKDOWN_CURRENT_LISTED = 10
+# First line of every comment this module writes; how the next run finds its own.
+COMMENT_MARKER = "<!-- crewlore-review -->"
+# What must be in scope before a comment is written, most talkative first: `always`;
+# `claims`, any claim covers a changed file; `declined`, a declined claim does;
+# `flagged`, the change itself reads like declined work.
+COMMENT_WHEN = ("always", "claims", "declined", "flagged")
+PROJECT_URL = "https://github.com/srijansk/crewlore"
 
 
 class ChangeError(RuntimeError):
@@ -82,6 +98,11 @@ class Report:
     @property
     def flagged(self) -> list[Match]:
         return [m for m in self.matches if m.flagged]
+
+    @property
+    def declined(self) -> list[Match]:
+        """Every match on declined work, flagged or not."""
+        return [m for m in self.matches if m.claim.adoption == "not_adopted"]
 
 
 # --- what a scope covers ------------------------------------------------------------
@@ -290,6 +311,131 @@ def post_comment(
     _run(["gh", "pr", "comment", str(number), "--body-file", "-", *where], cwd=cwd, stdin=body)
 
 
+# One page of a pull request's comments with what is needed to tell which one this
+# account wrote. `viewerDidAuthor` is GitHub's own answer; the login comparison covers
+# an app token, where the viewer is `name[bot]` and the comment's author is the Bot
+# `name` (a person may hold the login `name` too, hence the type check).
+_OWN_COMMENT_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $endCursor) {
+        nodes { databaseId body viewerDidAuthor author { __typename login } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+# One compact JSON object per page, so the pages `--paginate` prints back to back can
+# be read a line at a time.
+_OWN_COMMENT_JQ = (
+    "{viewer: .data.viewer.login, comments: [.data.repository.pullRequest.comments.nodes[]"
+    " | {id: .databaseId, body: .body, own: .viewerDidAuthor,"
+    " kind: .author.__typename, login: .author.login}]}"
+)
+_BOT_SUFFIX = "[bot]"
+
+
+def _slug(repo_slug: str | None, cwd: Path | None) -> str:
+    if repo_slug:
+        return repo_slug
+    return _run(
+        ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], cwd=cwd
+    ).strip()
+
+
+def _wrote(comment: dict, viewer: str) -> bool:
+    if comment.get("own") is True:
+        return True
+    return (
+        viewer.endswith(_BOT_SUFFIX)
+        and comment.get("kind") == "Bot"
+        and comment.get("login") == viewer[: -len(_BOT_SUFFIX)]
+    )
+
+
+def own_comment(number: int, slug: str, cwd: Path | None = None) -> tuple[int, str] | None:
+    """The id and body of the review comment this account already wrote on the pull
+    request, or None. Someone else's comment that copies the marker is never taken:
+    rewriting it would put this report under their name."""
+    owner, _, name = slug.partition("/")
+    if not owner or not name:
+        raise ChangeError(f"not an OWNER/REPO name: {sanitize_line(slug)}")
+    pages = _run(
+        [
+            "gh", "api", "graphql", "--paginate",
+            "-f", f"query={_OWN_COMMENT_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}",
+            "-F", f"number={number}", "--jq", _OWN_COMMENT_JQ,
+        ],
+        cwd=cwd,
+    )
+    for line in pages.splitlines():
+        if not line.strip():
+            continue
+        try:
+            page = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ChangeError("gh returned comments that could not be read") from exc
+        viewer = str(page.get("viewer") or "")
+        for comment in page.get("comments") or []:
+            body = str(comment.get("body") or "")
+            if body.startswith(COMMENT_MARKER) and _wrote(comment, viewer):
+                return int(comment["id"]), body
+    return None
+
+
+def edit_comment(comment_id: int, body: str, slug: str, cwd: Path | None = None) -> None:
+    _run(
+        [
+            "gh", "api", "--method", "PATCH", f"repos/{slug}/issues/comments/{comment_id}",
+            "-F", "body=@-", "--silent",
+        ],
+        cwd=cwd, stdin=body,
+    )
+
+
+def worth_comment(report: Report, when: str) -> bool:
+    """Whether the report clears the bar `when` sets (one of `COMMENT_WHEN`)."""
+    if when == "always":
+        return True
+    if when == "claims":
+        return bool(report.matches)
+    if when == "declined":
+        return bool(report.declined)
+    if when == "flagged":
+        return bool(report.flagged)
+    raise ValueError(f"unknown --comment-when value: {when}")
+
+
+def sync_comment(
+    number: int, report: Report, when: str = "always",
+    repo_slug: str | None = None, cwd: Path | None = None,
+) -> str:
+    """Bring the pull request's one review comment in line with the report.
+
+    Returns what was done: `posted`, `updated`, `unchanged`, `cleared` (the report no
+    longer clears the bar, so the earlier comment now says only that) or `none` (no
+    comment existed and none was due).
+    """
+    slug = _slug(repo_slug, cwd)
+    existing = own_comment(number, slug, cwd)
+    due = worth_comment(report, when)
+    if existing is None:
+        if not due:
+            return "none"
+        post_comment(number, render_markdown(report), slug, cwd)
+        return "posted"
+    comment_id, current = existing
+    body = render_markdown(report, brief=not due)
+    # GitHub stores a comment without its trailing newline.
+    if current.strip() == body.strip():
+        return "unchanged"
+    edit_comment(comment_id, body, slug, cwd)
+    return "updated" if due else "cleared"
+
+
 # --- rendering ----------------------------------------------------------------------------
 
 
@@ -343,33 +489,97 @@ def code(text: object) -> str:
     return f"`{cleaned}`" if cleaned else "`(empty)`"
 
 
-def render_markdown(report: Report) -> str:
-    lines = [
-        "### crewlore review",
-        "",
-        f"{len(report.matches)} claim(s) cover the files in this change; "
-        f"{len(report.flagged)} flagged.",
-    ]
-    for m in report.flagged:
+def _headline(report: Report) -> str:
+    flagged, declined = len(report.flagged), len(report.declined)
+    if flagged:
+        return (
+            f"**This change reads like {_count(flagged, 'approach', 'approaches')} the team "
+            "tried and declined.** The quoted source is below; read it before merging."
+        )
+    if declined:
+        return (
+            f"The team tried and declined {_count(declined, 'thing')} in the files this "
+            "change touches."
+        )
+    if report.matches:
+        return (
+            f"{_count(len(report.matches), 'claim')} from the team's knowledge "
+            f"{'covers' if len(report.matches) == 1 else 'cover'} the files this change "
+            "touches. None of it is declined work."
+        )
+    return "Nothing in the team's knowledge covers the files this change touches."
+
+
+def _count(n: int, noun: str, plural: str | None = None) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {plural or noun + 's'}"
+
+
+def _quoted(a) -> str:
+    """An anchor as `where (who): "what was said"`, each part a code span."""
+    who = anchor_attribution(a)
+    by = f" ({code(who)})" if who else ""
+    return f"{code(a.ref)}{by}: {code(a.quote)}"
+
+
+def _listed(matches: list[Match], cap: int) -> list[str]:
+    """Claims as list items. Declined work also says what to do instead and quotes its
+    source: the quote is what lets a reviewer check the claim without leaving the page."""
+    lines = []
+    for m in matches[:cap]:
+        lines.append(
+            f"- {code(claim_label(m.claim))} {code(m.claim.scope)}: {code(m.claim.statement)}"
+        )
+        if m.claim.adoption == "current":
+            continue
+        if m.claim.action:
+            lines.append(f"  - instead: {code(m.claim.action)}")
+        if m.claim.anchors:
+            lines.append(f"  - source: {_quoted(m.claim.anchors[0])}")
+    if len(matches) > cap:
+        lines.append(f"- and {len(matches) - cap} more; `lore review` prints every one.")
+    return lines
+
+
+_FOOTER = (
+    "<sub>From this repository's `.lore/`. Claims are evidence, not verdicts. "
+    f"Posted by [crewlore]({PROJECT_URL}).</sub>"
+)
+
+
+def render_markdown(report: Report, *, brief: bool = False) -> str:
+    """The report as a pull-request comment. `brief` keeps the opening line only: what
+    an earlier comment is rewritten to once the change no longer calls for one."""
+    lines = [COMMENT_MARKER, "### crewlore review", "", _headline(report)]
+    flagged = [] if brief else report.flagged
+    for m in flagged:
         lines.append("")
         lines.append(f"> **Declined before.** {code(m.claim.statement)}")
         if m.claim.action:
             lines.append(f"> **Instead:** {code(m.claim.action)}")
         for a in m.claim.anchors[:MARKDOWN_ANCHORS]:
-            who = anchor_attribution(a)
-            by = f" ({code(who)})" if who else ""
-            lines.append(f"> {code(a.ref)}{by}: {code(a.quote)}")
-    others = [m for m in report.matches if not m.flagged]
-    if others:
+            lines.append(f"> {_quoted(a)}")
+    declined = [] if brief else [m for m in report.declined if not m.flagged]
+    if declined:
         lines.append("")
-        for m in others:
-            lines.append(
-                f"- {code(claim_label(m.claim))} {code(m.claim.scope)}: {code(m.claim.statement)}"
-            )
+        also = "Also declined" if flagged else "Declined"
+        lines.append(f"**{also} in these files**")
+        lines.append("")
+        lines += _listed(declined, MARKDOWN_DECLINED_LISTED)
+    current = [] if brief else [m for m in report.matches if m.claim.adoption == "current"]
+    if current:
+        extra = " also" if flagged or declined else ""
+        verb = "covers" if len(current) == 1 else "cover"
+        lines.append("")
+        lines.append(
+            f"<details><summary>{_count(len(current), 'current claim')}{extra} {verb} "
+            "these files</summary>"
+        )
+        lines.append("")
+        lines += _listed(current, MARKDOWN_CURRENT_LISTED)
+        lines.append("")
+        lines.append("</details>")
     lines.append("")
-    lines.append(
-        "<sub>Claims come from the repository's `.lore/`; they are evidence, not verdicts.</sub>"
-    )
+    lines.append(_FOOTER)
     text = "\n".join(lines)
     if len(text.encode("utf-8")) > MARKDOWN_MAX_BYTES:
         cut = text.encode("utf-8")[:MARKDOWN_MAX_BYTES].decode("utf-8", "ignore")
@@ -389,6 +599,11 @@ def to_json(report: Report) -> dict:
             "title": sanitize_line(report.change.title),
             "files": report.change.files,
             "partial": report.change.partial,
+        },
+        "counts": {
+            "claims": len(report.matches),
+            "declined": len(report.declined),
+            "flagged": len(report.flagged),
         },
         "flagged": [_entry(m) for m in report.flagged],
         "claims": [_entry(m) for m in report.matches if not m.flagged],

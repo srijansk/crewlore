@@ -99,6 +99,45 @@ lore install --project --hooks       # plus Claude Code hooks: a file's claims a
 
 The plugin is the same `/lore` skill (invoked as `/crewlore:lore`) and the same three hooks, generated from the installer's own text, so the plugin and `lore install --hooks` are two ways to the same files: pick one, since with both Claude Code runs each hook twice. The plugin bundles no Python; the skill and the hooks call the `lore` command, so `pipx install crewlore` is still needed on the machine. Each crewlore release bumps the plugin's version; `/plugin update crewlore@crewlore` fetches it; restart Claude Code or run `/reload-plugins` to load it.
 
+## Check pull requests against it
+
+A pull request that touches work the team already tried and declined gets one comment saying so, with the quote. Commit `.lore/` and add this workflow:
+
+```yaml
+# .github/workflows/crewlore-review.yml
+name: crewlore review
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: srijansk/crewlore@v0.6.0
+```
+
+The comment looks like this:
+
+> ### crewlore review
+>
+> The team tried and declined 1 thing in the files this change touches.
+>
+> **Declined in these files**
+>
+> - `decision · not adopted` `services/billing`: `Storing the Stripe idempotency key in Redis was proposed and rejected in review because the check has to run inside the database transaction.`
+>   - instead: `keep the key in the same transaction as the charge`
+>   - source: `services/billing/webhook.py:88`: `Don't put the key in Redis. Must be inside the transaction.`
+
+- **No model, no key.** The check reads the committed claims and the pull request's title, description and file names. Building the book needs a model; checking a pull request against it does not.
+- **One comment, kept current.** Later pushes rewrite the same comment. By default it speaks only when declined work covers a changed file, and it never fails the build unless you set `fail-on-flagged`.
+- **The same check locally:** `lore review` on your branch before you push.
+
+Inputs, outputs, and how to run it on pull requests from forks are in [`docs/review.md`](https://github.com/srijansk/crewlore/blob/main/docs/review.md#in-github-actions).
+
 ## What you get
 
 Raw, messy sessions go in. Out comes a **claim**: one reusable thing the team learned, with four parts.
@@ -232,7 +271,7 @@ Knowledge discovered inside an agent session is private by default and lost by d
 | `lore import-prs OWNER/REPO` | Compile a GitHub repository's pull-request threads. Scans closed PRs by default (`--state open` or `all`), agent-authored only (`--all-authors` for every PR), most recently updated first (`--limit N`). Needs the `gh` CLI. |
 | `lore query "<task>"` | Retrieve the claims most relevant to a task, with their ids (records usage). `--json` for scripts; `--exit-code` to exit 4 when nothing matched. |
 | `lore explain <scope>` | Everything known about one scope: current practice first, then declined work, each with its anchors and authors, plus live conflicts and the scopes nested under it. `--json`; `--exit-code` for 3 on an ambiguous name and 4 on no match. |
-| `lore review [PR]` | Check the files a change touches (the current branch, or a pull request through `gh`) against the claims that cover them; declined work first, and a flag when the change reads like an approach the team declined. `--comment` posts the report on the PR; `--json`; `--exit-code` for 5 when flagged. See [`docs/review.md`](https://github.com/srijansk/crewlore/blob/main/docs/review.md). |
+| `lore review [PR]` | Check the files a change touches (the current branch, or a pull request through `gh`) against the claims that cover them; declined work first, and a flag when the change reads like an approach the team declined. `--comment` keeps the report as one comment on the PR, rewritten in place (`--comment-when` sets the bar); `--json`; `--exit-code` for 5 when flagged. Also a GitHub Action. See [`docs/review.md`](https://github.com/srijansk/crewlore/blob/main/docs/review.md). |
 | `lore feedback <id>… --influential` / `--overridden` / `--corrected NOTE` | Tell the layer what became of served claims. Influential and overridden feed the lifecycle; a correction is written to a tracked file beside the claims (commit it with the book) and shown wherever the claim is served. |
 | `lore status` | Show claim/conflict counts and how much of the layer is actually being read. |
 | `lore install` / `lore uninstall` | Put the `/lore` skill into your coding assistant (`--project` for this repo, `--always-on` to add a block to its instruction file, `--hooks` for Claude Code hooks, `--force` to replace a skill file crewlore did not write), or remove exactly what was written. |
@@ -293,7 +332,7 @@ The code, pinned data revision and reproduction recipe are in [`studies/palm/`](
 > [!NOTE]
 > **Alpha.** The on-disk format may change before 1.0; format changes are listed in the [CHANGELOG](https://github.com/srijansk/crewlore/blob/main/CHANGELOG.md). Tested on Python 3.10–3.14, with no network calls in the test suite.
 
-- **Works today:** capture from Claude Code transcripts and GitHub pull-request threads, secret scrubbing, the compile pipeline (verbatim-anchor gate, derived anchor positions, adoption field, conflict recording, authority scoring), the book, `lore query` and `lore explain`, `lore review`, the `/lore` skill and Claude Code hooks (`lore install`), git hooks that compile after each commit (`lore hook install`), the MCP server, feedback and corrections, and unused-claim decay.
+- **Works today:** capture from Claude Code transcripts and GitHub pull-request threads, secret scrubbing, the compile pipeline (verbatim-anchor gate, derived anchor positions, adoption field, conflict recording, authority scoring), the book, `lore query` and `lore explain`, `lore review` and its GitHub Action, the `/lore` skill and Claude Code hooks (`lore install`), git hooks that compile after each commit (`lore hook install`), the MCP server, feedback and corrections, and unused-claim decay.
 - **Limits worth knowing:** retrieval is word overlap, not embeddings; the only transcript source is Claude Code (Cursor, Codex and Copilot sessions come in through the PR path); commits outside a pull request are not read; there is no approve-before-serve gate, so review the `.lore/` diff in a PR; the conflict detector flags a disagreement only when one claim is marked not adopted or forbids what another prescribes, so two sessions that merely pick different answers go unflagged; usage and decay are per machine, not shared across the team.
 - **Planned:** a human approve-before-serve gate, transcript adapters for other coding agents, embedding-based retrieval, capture at session end without waiting for a commit, and a shared usage signal across teammates.
 

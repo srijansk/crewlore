@@ -21,17 +21,28 @@ lore review 42 --github owner/repo      # another repository
 lore review 42 --comment                # also post the Markdown report as a comment on the PR
 ```
 
-Without `--comment` nothing is posted; the report is printed. With it, one comment is added each time the command runs, so wire it to run once per push rather than per commit. Every claim field in the comment is rendered inside a code span and never inside a table (GitHub splits table cells on `|` before it reads inline code), so model-written text cannot mention a person, link out, or restyle the comment. The file list comes from GitHub's paginated pull-request files endpoint, so pull requests with more than 100 files (`gh pr view` stops there without saying so) and non-ASCII paths are read in full; renamed files are listed under both names. GitHub lists at most 3000 files, and a larger pull request is refused rather than reviewed in part.
+Without `--comment` nothing is posted; the report is printed. With it, the pull request keeps **one** comment: the first run posts it, and every later run rewrites that same comment, so a branch that is pushed ten times still has one. The comment opens with a hidden marker, and only a marked comment written by the account running the command is ever rewritten; a comment someone else wrote is left alone even if it copies the marker.
+
+```bash
+lore review 42 --comment --comment-when declined   # only when declined work covers a changed file
+lore review 42 --markdown-file report.md           # also append the Markdown report to a file
+```
+
+`--comment-when` sets what must be in scope before a comment is written: `always` (the default), `claims` (any claim covers a changed file), `declined` (a declined claim does) or `flagged` (the change itself reads like declined work). Below the bar no comment is posted. If an earlier run did post one and a later push takes the change below the bar, that comment is rewritten to a single line saying so, rather than left describing a change that no longer exists.
+
+The comment leads with declined work. A flagged claim is quoted with what to do instead and up to two of its sources. Other declined claims that cover the changed files are listed with their alternative and one source each, ten at most. Current claims are folded under a summary line. Every claim field is rendered inside a code span and never inside a table (GitHub splits table cells on `|` before it reads inline code), so model-written text cannot mention a person, link out, or restyle the comment. The file list comes from GitHub's paginated pull-request files endpoint, so pull requests with more than 100 files (`gh pr view` stops there without saying so) and non-ASCII paths are read in full; renamed files are listed under both names. GitHub lists at most 3000 files, and a larger pull request is refused rather than reviewed in part.
+
+When the review ran but the comment could not be written (a read-only token, say), the report is still printed and the command exits 6, so a script can tell "no comment" from "no review". With `--json`, the report carries `counts` (claims, declined, flagged) and, when `--comment` was passed, `comment`: `posted`, `updated`, `unchanged`, `cleared`, `none` or `failed`.
 
 ## In GitHub Actions
 
-Runs on every pull request, posts the report when a declined approach is flagged, and never fails the build: the claims are evidence, not verdicts. It needs a crewlore release that includes `lore review`. On a pull request from a fork the workflow token is read-only, so the comment step reports that it could not post instead of failing.
+The repository is also a GitHub Action. Commit `.lore/`, add this file as `.github/workflows/crewlore-review.yml`, and a pull request that touches work the team declined gets one comment quoting the source:
 
 ```yaml
 name: crewlore review
 on:
   pull_request:
-    types: [opened, synchronize]
+    types: [opened, edited, synchronize, reopened]
 permissions:
   contents: read
   pull-requests: write
@@ -39,26 +50,40 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
-      - run: uv tool install crewlore
-      - name: Review the change against .lore/
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set +e
-          lore review ${{ github.event.pull_request.number }} --exit-code >/dev/null
-          rc=$?
-          set -e
-          case "$rc" in
-            5) lore review ${{ github.event.pull_request.number }} --comment \
-                 || echo "could not post the comment (a fork's token is read-only)" ;;
-            0) echo "no declined approach flagged" ;;
-            *) echo "lore review did not run (exit $rc); not failing the build" ;;
-          esac
+      - uses: actions/checkout@v7
+      - uses: srijansk/crewlore@v0.6.0
 ```
 
-No model is called: `lore review` reads the committed `.lore/claims/claims.jsonl` and the pull request's metadata only. Nothing leaves the runner except the comment it posts.
+`edited` is in the list because the pull request's title and description are part of what is matched. The action never fails the build unless you ask it to: claims are evidence, not verdicts.
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `comment` | `declined` | When to keep a comment: `declined`, `flagged`, `claims`, `always`, or `never` for the job summary only. Same meanings as `--comment-when`. |
+| `fail-on-flagged` | `false` | `true` fails the step when the change reads like declined work. |
+| `path` | `.` | Directory that holds the `.lore/` to review against. |
+| `pull-request` | the triggering pull request | Pull request number, for workflows started another way. |
+| `github-token` | the workflow token | Reads the pull request and writes the comment. |
+| `python` | `python3` | A Python 3.10 or newer on the runner. |
+
+Outputs: `claims`, `declined` and `flagged` are counts; `comment` is what became of the comment (`posted`, `updated`, `unchanged`, `cleared`, `none`, `failed`, or `skipped` when the input is `never`). The Markdown report is always written to the job summary.
+
+What it does on the runner: builds a private virtual environment under the runner's temp directory, installs crewlore from the action's own pinned checkout (not from PyPI), and runs `lore review`. The job's Python and `PATH` are left as they were, and no other action runs inside it. It needs Python 3.10 or newer and the `gh` CLI, both present on GitHub-hosted Linux, macOS and Windows runners. No model is called: the review reads the committed `.lore/claims/claims.jsonl` and the pull request's title, description and file names. Nothing leaves the runner except the comment.
+
+With the workflow above, `actions/checkout` gives the pull request merged into its base, so a pull request that edits `.lore/` is reviewed against its own edits. To review against the base branch's claims only, check out the base: `with: { ref: ${{ github.event.pull_request.base.sha }} }`.
+
+### Pull requests from forks
+
+On a pull request from a fork, the `pull_request` event's token is read-only whatever `permissions:` says. The action then warns that it could not comment, leaves the report in the job summary, and does not fail.
+
+To comment on fork pull requests, run on `pull_request_target`, which runs in the base repository with a token that can write:
+
+```yaml
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+```
+
+Leave the rest of the workflow as it is. Under this event `actions/checkout` checks out the base branch, so the claims come from the base repository, and the action reads the pull request's title, description and file names through the API as text to match, never as code. That is what makes it safe here. The usual warning still applies to anything else in the job: do not add steps that check out or run the pull request's code in a workflow triggered this way.
 
 ## How matching works
 
