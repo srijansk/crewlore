@@ -101,17 +101,20 @@ def test_dependencies_are_installed_by_hash_and_are_the_locked_ones():
     assert body.strip() == exported.strip(), "action-requirements.txt has drifted from uv.lock"
 
 
-def test_dependabot_never_edits_the_exported_requirements():
+def test_dependabot_version_updates_skip_the_exported_requirements():
     """`action-requirements.txt` is exported from `uv.lock`. Dependabot bumps a pin in a
     requirements file line by line and never runs `uv export`, so a pull request of its
     own leaves the lock behind and the test above fails it as drift. Every Python entry
-    in its config therefore skips the file."""
+    in its config therefore skips the file. (`exclude-paths` covers version updates; a
+    security update does not honour it.)"""
     config = yaml.safe_load(
         (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     )
     for update in config["updates"]:
         if update["package-ecosystem"] in {"pip", "uv"}:
-            assert REQUIREMENTS.name in update.get("exclude-paths", []), update
+            excluded = update.get("exclude-paths")
+            # Dependabot reads anything but a list here as no exclusion at all.
+            assert isinstance(excluded, list) and REQUIREMENTS.name in excluded, update
 
 
 def _review_step(tmp_path, *, comment="declined", strict="false", book="tests/fixtures/action-book",
