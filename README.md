@@ -209,7 +209,7 @@ One claim from a merged pull request, where an alternative was tried and turned 
 >
 > > *anchor* `pr_pydantic__pydantic-ai__7560#event-65` — "Per maintainer decision, caching stays off unless `cache` (or the `Caching` capability) or a provider-specific cache setting asks for it; turning it on by default waits for v3."
 
-The example records no conflicts. The detector flags a disagreement only with evidence of one: a claim marked not adopted beside a current one, or one claim forbidding what another prescribes. Three claims that all forbid touching the repository's `.github/` directory agree, so they are not reported as one. The blind spot that leaves is listed under limits below.
+The example records no conflicts. The detector flags a disagreement only with evidence of one: a claim marked not adopted beside a current one, or one claim forbidding what another prescribes. When one session holds a statement current and another records the same statement as not adopted, the book keeps both as separate claims and records the pair as a conflict. Three claims that all forbid touching the repository's `.github/` directory agree, so they are not reported as one. The blind spot that leaves is listed under limits below.
 
 The older snapshot, [`docs/examples/pydantic-ai/`](https://github.com/srijansk/crewlore/tree/main/docs/examples/pydantic-ai/), is three Claude Code sessions compiled with crewlore 0.1.0 in May 2026. Its README explains what it can and cannot show.
 

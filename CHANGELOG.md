@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **One statement that one session holds current and another records as not adopted is kept as two claims.** A claim's id is a hash of its kind, scope and statement, so the two arrived under one id and were merged: the book kept whichever verdict was compiled first, counted the other session as support for it (authority 0.5 to 0.65), cited that session's quote as evidence, and recorded no conflict. `lore review` then flagged a change that re-proposed the statement only when the declining session had been compiled first. Each verdict is now its own claim with its own anchors and authority, the pair is recorded as a conflict whether or not the two share a topic, and the result is the same in either order. The shipped example is unchanged: its 130 claims and its book come out byte-identical, with no conflict.
+- **What changes in a store when this happens.** The two claims get new ids derived from the one they shared, and that id is retired. The claim already in the store keeps its entry time, usage, status and authority under its new id; the other starts fresh. A correction written against the retired id is attached to neither claim, because it cannot say which verdict it was about: `lore status` reports it, and its `claim_id` in `.lore/claims/corrections.jsonl` can be pointed at the claim it belongs to.
+- **What does not change.** The committed line still wins over a re-read of the sessions it was compiled from, so a verdict edited on its line in review stands. A store that already holds a claim merged this way keeps it as it is, because the stored claim carries the dissenting session's anchor and reads as having absorbed it; `lore compile --rebuild` with both sessions on disk splits it.
+
 ## 0.6.0 — 2026-12-14
 
 ### Added

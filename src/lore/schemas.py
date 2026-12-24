@@ -40,6 +40,22 @@ def claim_id(kind: str, scope: str, statement: str) -> str:
     return f"clm_{digest}"
 
 
+def verdict_id(shared: str, adoption: str) -> str:
+    """The id of one verdict on a statement that sessions disagree about.
+
+    `claim_id` leaves the verdict out, so a session that holds an approach current
+    and one that records the same statement as not adopted arrive under one id. The
+    compiler keeps them as two claims (`pipeline._filed_ids`), each under the id this
+    derives from the shared one. The shared id then names neither of them: usage,
+    entry time and corrections are keyed by id, and an id left with one of the two
+    would pass what the store recorded under it to that claim, whichever of them it
+    was recorded about.
+    """
+    key = f"{shared}|{adoption}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"clm_{digest}"
+
+
 class NSFEvent(BaseModel):
     """Normalized Session Format event — the harness-agnostic capture unit.
 
@@ -123,7 +139,8 @@ class Claim(BaseModel):
     # confident assertion of X: the claim reads fluently, cites a real line, and
     # is wrong about the world. `not_adopted` gives the extractor somewhere to
     # record the rejection; `action` then says what to do instead. Excluded from
-    # the content-addressed id, like `topic`.
+    # the content-addressed id, like `topic`; when sessions give one statement both
+    # verdicts, each gets its own id (`verdict_id`).
     adoption: Adoption = "current"
     provenance: Provenance
     anchors: list[Anchor] = Field(default_factory=list)
