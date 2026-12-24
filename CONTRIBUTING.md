@@ -49,6 +49,10 @@ If you're fixing a bug, please include a regression test that fails on `main` an
 - Run `uv run pytest` and `uv run ruff check .` before pushing.
 - Reference the issue or discussion the PR addresses.
 
+## Updating a dependency
+
+Versions are pinned in `uv.lock`, and `action-requirements.txt` (the hash-pinned list the review action installs) is exported from it, so the two change in the same commit. Run `uv lock --upgrade-package <name>`, then regenerate `action-requirements.txt` with the `uv export` command in its header, keeping the comment lines at the top; `tests/unit/test_review_action.py` fails while the two differ. Dependabot skips that file (`exclude-paths` in `.github/dependabot.yml`) because it would bump a pin there and leave the lock behind.
+
 ## Releasing
 
 A release is a commit on `main` followed by a tag. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the sdist and wheel, publishes them to PyPI through trusted publishing, and creates the GitHub release with that version's CHANGELOG section as the notes. The workflow refuses a tag whose version does not match `pyproject.toml`. In order:

@@ -6,6 +6,12 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    # action-requirements.txt is exported from uv.lock (see its header). Dependabot would
+    # bump a pin in it and leave the lock behind, and tests/unit/test_review_action.py
+    # fails that as drift. So this entry reads pyproject.toml only; pinned versions move
+    # through uv, as CONTRIBUTING.md describes.
+    exclude-paths:
+      - action-requirements.txt
     labels:
       - dependencies
 
