@@ -253,6 +253,148 @@ def test_adoption_split_within_one_session_is_not_a_conflict():
     assert result.conflicts == []
 
 
+# --- one statement, opposite verdicts ---------------------------------------------
+#
+# A claim's id is a hash of kind, scope and statement, so a session that holds an
+# approach current and a session that records the same statement as not adopted
+# produce one id. Merging them keeps whichever verdict arrived first, counts the
+# dissent as support and cites its quote as evidence for the verdict it contradicts.
+
+_REDIS = "Store the idempotency key in Redis."
+
+
+def _verdict_pair():
+    held = _claim(_REDIS, "ses_1", kind="decision")
+    declined = _claim(
+        _REDIS, "ses_2", kind="decision", adoption="not_adopted",
+        action="Keep the idempotency key inside the transaction.",
+    )
+    return held, declined
+
+
+def _compile_verdict_pair(order=("ses_1", "ses_2"), prior=None, topic=None):
+    held, declined = _verdict_pair()
+    if topic:
+        held = held.model_copy(update={"topic": topic})
+        declined = declined.model_copy(update={"topic": topic})
+    sessions = {sid: _signal_events(sid) for sid in order}
+    extractor = DictExtractor({"ses_1": [held], "ses_2": [declined]})
+    return compile_sessions(sessions, extractor, prior_claims=prior)
+
+
+def _verdicts(claims):
+    return {c.id: c.adoption for c in claims}
+
+
+def _shape(claims):
+    return sorted((c.id, c.adoption, c.authority, tuple(a.ref for a in c.anchors)) for c in claims)
+
+
+def test_one_statement_held_by_one_session_and_declined_by_another_stays_two_claims():
+    result = _compile_verdict_pair()
+    assert sorted(c.adoption for c in result.claims) == ["current", "not_adopted"]
+    assert len({c.id for c in result.claims}) == 2
+
+
+def test_a_session_with_the_opposite_verdict_is_neither_support_nor_evidence():
+    held, _ = _verdict_pair()
+    alone = compile_sessions({"ses_1": _signal_events("ses_1")}, DictExtractor({"ses_1": [held]}))
+    by_verdict = {c.adoption: c for c in _compile_verdict_pair().claims}
+    assert [a.ref for a in by_verdict["current"].anchors] == ["ses_1#t1"]
+    assert [a.ref for a in by_verdict["not_adopted"].anchors] == ["ses_2#t1"]
+    for claim in by_verdict.values():
+        assert claim.authority == alone.claims[0].authority  # one session each
+
+
+def test_neither_claim_of_a_verdict_pair_keeps_the_id_they_share():
+    # Usage, entry time and corrections are keyed by id. An id left with one of the
+    # two would pass what the store recorded under it to that claim, whichever of
+    # them it was recorded about.
+    held, declined = _verdict_pair()
+    assert held.id == declined.id
+    assert held.id not in _verdicts(_compile_verdict_pair().claims)
+
+
+def test_a_verdict_pair_gets_the_same_ids_whichever_session_compiles_first():
+    forward = _compile_verdict_pair(("ses_1", "ses_2"))
+    backward = _compile_verdict_pair(("ses_2", "ses_1"))
+    assert len(forward.claims) == 2
+    assert _verdicts(forward.claims) == _verdicts(backward.claims)
+
+
+def test_opposite_verdicts_on_one_statement_are_a_conflict_even_without_a_topic():
+    # The topic key only decides which claims are compared. Here nothing needs
+    # comparing: the statement is the same and the verdicts are opposite.
+    result = _compile_verdict_pair()
+    assert len(result.conflicts) == 1
+    assert set(result.conflicts[0].claim_ids) == {c.id for c in result.claims}
+    assert len(result.conflicts[0].claim_ids) == 2
+    assert "not adopted" in result.conflicts[0].reason
+
+
+def test_a_verdict_pair_that_also_shares_a_topic_is_recorded_once():
+    result = _compile_verdict_pair(topic="idem-key-store")
+    assert len(result.conflicts) == 1
+    assert set(result.conflicts[0].claim_ids) == {c.id for c in result.claims}
+
+
+def test_recompiling_a_verdict_pair_changes_nothing():
+    first = _compile_verdict_pair()
+    again = _compile_verdict_pair(prior=first.claims)
+    assert len(first.claims) == 2
+    assert _shape(again.claims) == _shape(first.claims)
+    assert [c.id for c in again.conflicts] == [c.id for c in first.conflicts]
+
+
+def test_a_verdict_pair_is_unchanged_by_a_compile_that_has_only_one_of_its_sessions():
+    # A teammate has the committed claims and, at most, their own session.
+    first = _compile_verdict_pair()
+    assert len(first.claims) == 2
+    for only in (("ses_1",), ("ses_2",), ()):
+        again = _compile_verdict_pair(order=only, prior=first.claims)
+        assert _shape(again.claims) == _shape(first.claims)
+
+
+def test_a_declined_record_keeps_its_id_once_the_adopted_line_is_gone():
+    # The adopted line was removed in review and its session is not on this machine.
+    # The declined record must not come back from the cache under a second id.
+    first = _compile_verdict_pair()
+    declined = [c for c in first.claims if c.adoption == "not_adopted"]
+    assert len(first.claims) == 2 and len(declined) == 1
+    again = _compile_verdict_pair(order=("ses_2",), prior=declined)
+    assert _verdicts(again.claims) == _verdicts(declined)
+
+
+# GUARD: the committed line wins. A re-read of the session a stored claim came from
+# does not get to overturn the stored verdict, nor to stand beside it as a dissent.
+def test_a_stored_verdict_wins_over_a_reread_of_the_same_session():
+    held, _ = _verdict_pair()
+    elsewhere = Anchor(source_kind="transcript", ref="ses_1#t9", quote="we dropped Redis")
+    reread = held.model_copy(update={"adoption": "not_adopted", "anchors": [elsewhere]})
+    result = compile_sessions(
+        {"ses_1": _signal_events("ses_1")}, DictExtractor({"ses_1": [reread]}),
+        prior_claims=[held],
+    )
+    assert _verdicts(result.claims) == {held.id: "current"}
+    assert result.conflicts == []
+
+
+# GUARD: a verdict changed on the committed line in review stands against every
+# session that line was compiled from, not only the one its provenance names.
+def test_a_verdict_changed_on_the_committed_line_wins_over_the_sessions_it_merged():
+    s1 = _claim(_REDIS, "ses_1", kind="decision")
+    s2 = _claim(_REDIS, "ses_2", kind="decision")
+    sessions = {"ses_1": _signal_events("ses_1"), "ses_2": _signal_events("ses_2")}
+    extractor = DictExtractor({"ses_1": [s1], "ses_2": [s2]})
+    merged = compile_sessions(sessions, extractor).claims
+    assert len(merged) == 1 and len(merged[0].anchors) == 2
+    reviewed = [merged[0].model_copy(update={"adoption": "not_adopted"})]
+
+    result = compile_sessions(sessions, extractor, prior_claims=reviewed)
+    assert _verdicts(result.claims) == {s1.id: "not_adopted"}
+    assert result.conflicts == []
+
+
 def test_forbidding_what_another_claim_prescribes_is_a_conflict():
     put = _claim(
         "The idempotency key lives in Redis.", "ses_1", topic="idem-key-store",

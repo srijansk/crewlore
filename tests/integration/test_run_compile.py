@@ -7,9 +7,11 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from typer.testing import CliRunner
 
 import lore.compile.run as run_module
 from lore.actuation import apply_lifecycle
+from lore.cli import app
 from lore.compile.run import (
     CompileInProgress,
     HeadMoved,
@@ -18,7 +20,8 @@ from lore.compile.run import (
     run_compile,
     run_render,
 )
-from lore.schemas import Anchor, Claim, NSFEvent, Provenance
+from lore.review import Change, review
+from lore.schemas import Anchor, Claim, NSFEvent, Provenance, UsageStats
 from lore.serve.server import KnowledgeServer
 from lore.store import LoreStore
 
@@ -294,6 +297,160 @@ def test_a_claim_archived_on_its_line_in_review_stays_archived_when_the_cache_re
         store.load_claims(), now=datetime.now(timezone.utc), max_unused_age=timedelta(days=30)
     )
     assert {c.id: c.status for c in pruned}[archived.id] == "archived"
+
+
+# --- one statement, opposite verdicts ---------------------------------------------
+#
+# Two sessions record the same statement, one as current practice and one as tried
+# and declined. Both hash to one id, and the second compile used to fold the later
+# session into the stored claim: one verdict in the book, the other session counted
+# as support for it, no conflict.
+
+_REDIS = "Store the idempotency key in Redis."
+
+
+def _compile_one_session_after_the_other(tmp_path, order):
+    extractor = DictExtractor(
+        {
+            "held": [_claim(_REDIS, "held", kind="decision")],
+            "declined": [_claim(_REDIS, "declined", kind="decision", adoption="not_adopted")],
+        }
+    )
+    store = LoreStore(tmp_path)
+    store.init()
+    for sid in order:
+        _signal_session(store, sid, "use idempotency key")
+        run_compile(store, extractor)
+    return store
+
+
+@pytest.mark.parametrize("order", [("held", "declined"), ("declined", "held")])
+def test_a_statement_one_session_holds_and_another_declines_is_stored_as_both(tmp_path, order):
+    store = _compile_one_session_after_the_other(tmp_path, order)
+    claims = store.load_claims()
+    assert sorted(c.adoption for c in claims) == ["current", "not_adopted"]
+    for claim in claims:  # each cites its own session and nothing from the other
+        assert [a.ref for a in claim.anchors] == [f"{claim.provenance.session}#1"]
+    assert len({c.authority for c in claims}) == 1  # neither gained from the other
+    conflicts = store.load_conflicts()
+    assert len(conflicts) == 1
+    assert set(conflicts[0].claim_ids) == {c.id for c in claims}
+    book = (tmp_path / ".lore" / "knowledge" / "README.md").read_text()
+    assert f"**[decision]** {_REDIS}" in book
+    assert f"**[decision · not adopted]** {_REDIS}" in book
+
+    before = store.claims_path.read_bytes()
+    run_compile(store, DictExtractor({}))  # the cache replays both sessions
+    assert store.claims_path.read_bytes() == before
+    assert run_render(store).changed_lines == 0
+    assert store.claims_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("order", [("held", "declined"), ("declined", "held")])
+def test_a_change_reproposing_the_declined_statement_is_flagged_in_either_order(tmp_path, order):
+    # What `lore review --exit-code` acts on must not depend on which session
+    # happened to be compiled first.
+    store = _compile_one_session_after_the_other(tmp_path, order)
+    change = Change(
+        label="pull request #7",
+        title="Store the idempotency key in Redis",
+        body="Moves the idempotency key to Redis.",
+        files=["services/billing/idempotency.py"],
+    )
+    report = review(store.load_claims(), change)
+    assert [m.claim.adoption for m in report.flagged] == ["not_adopted"]
+
+
+_LONG_AGO = datetime(2026, 1, 5, tzinfo=timezone.utc)
+
+
+def _compile_the_other_session_onto(tmp_path, first, record):
+    """Compile `first`, give its stored claim `record`, then compile the other session."""
+    store = _compile_one_session_after_the_other(tmp_path, (first,))
+    (stored,) = store.load_claims()
+    store.write_claims([stored.model_copy(update=record)])
+    other = "held" if first == "declined" else "declined"
+    store = _compile_one_session_after_the_other(tmp_path, (other,))
+    return {c.adoption: c for c in store.load_claims()}
+
+
+def test_an_adoption_that_follows_a_declined_record_starts_with_a_clean_record(tmp_path):
+    # The declined record aged out and was overridden in use. None of that is about
+    # the adoption a later session records: it must not be archived on arrival.
+    worn = {
+        "compiled_at": _LONG_AGO, "status": "archived",
+        "usage": UsageStats(times_served=3, times_overridden=3),
+    }
+    by_verdict = _compile_the_other_session_onto(tmp_path, "declined", worn)
+    assert sorted(by_verdict) == ["current", "not_adopted"]
+    declined, held = by_verdict["not_adopted"], by_verdict["current"]
+    assert (declined.status, declined.compiled_at) == ("archived", _LONG_AGO)
+    assert declined.usage.times_overridden == 3
+    assert held.usage == UsageStats() and held.compiled_at > _LONG_AGO
+    (after,) = apply_lifecycle(
+        [held], now=datetime.now(timezone.utc), max_unused_age=timedelta(days=30)
+    )
+    assert after.status == "active"
+
+
+def test_a_claim_in_use_keeps_its_record_when_another_session_declines_it(tmp_path):
+    used = {
+        "compiled_at": _LONG_AGO, "authority": 0.8,
+        "usage": UsageStats(times_served=4, times_influential=2),
+    }
+    by_verdict = _compile_the_other_session_onto(tmp_path, "held", used)
+    assert sorted(by_verdict) == ["current", "not_adopted"]
+    held, declined = by_verdict["current"], by_verdict["not_adopted"]
+    assert (held.compiled_at, held.authority, held.usage.times_served) == (_LONG_AGO, 0.8, 4)
+    assert held.usage.times_influential == 2
+    assert declined.usage == UsageStats() and declined.compiled_at > _LONG_AGO
+
+
+def test_a_correction_on_the_shared_id_is_reported_when_the_statement_splits(tmp_path):
+    # A note written against the one id cannot say which verdict it was about. It is
+    # handed to neither claim, and `lore status` says so and why.
+    store = _compile_one_session_after_the_other(tmp_path, ("held",))
+    (stored,) = store.load_claims()
+    KnowledgeServer(store).correct([stored.id], "moved into the transaction", author="alice")
+    store = _compile_one_session_after_the_other(tmp_path, ("declined",))
+
+    noted = set(KnowledgeServer(store).corrections_by_claim())
+    assert noted == {stored.id} and not noted & {c.id for c in store.load_claims()}
+    status = CliRunner().invoke(app, ["status", "--repo", str(tmp_path)]).stdout
+    assert "1 correction(s) refer to claims no longer in the store" in status
+    assert "sessions disagree" in status
+
+
+# GUARD: a store compiled before the two verdicts were kept apart may hold them as one
+# claim, the dissenting session's quote among its anchors. A compile leaves that line as
+# committed, like any other; a rebuild re-reads both sessions and splits it.
+def test_a_claim_merged_across_verdicts_before_stays_until_a_rebuild(tmp_path):
+    store = _compile_one_session_after_the_other(tmp_path, ("held", "declined"))
+    by_verdict = {c.adoption: c for c in store.load_claims()}
+    merged_before = by_verdict["current"].model_copy(
+        update={
+            "id": _claim(_REDIS, "held", kind="decision").id,
+            "anchors": by_verdict["current"].anchors + by_verdict["not_adopted"].anchors,
+            "authority": 0.65,
+        }
+    )
+    store.write_claims([merged_before])
+    committed = store.claims_path.read_bytes()
+
+    run_compile(store, DictExtractor({}))  # the cache replays both sessions
+    assert store.claims_path.read_bytes() == committed
+
+    extractor = DictExtractor(
+        {
+            "held": [_claim(_REDIS, "held", kind="decision")],
+            "declined": [_claim(_REDIS, "declined", kind="decision", adoption="not_adopted")],
+        }
+    )
+    run_compile(store, extractor, rebuild=True)
+    rebuilt = store.load_claims()
+    assert sorted(c.adoption for c in rebuilt) == ["current", "not_adopted"]
+    assert all(len(c.anchors) == 1 and c.authority < 0.65 for c in rebuilt)
+    assert len(store.load_conflicts()) == 1
 
 
 # GUARDS: a render reproduces the stored claims and nothing else — not a cached
