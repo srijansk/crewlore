@@ -113,7 +113,7 @@ def test_dependabot_version_updates_skip_the_exported_requirements():
     for update in config["updates"]:
         if update["package-ecosystem"] in {"pip", "uv"}:
             excluded = update.get("exclude-paths")
-            # Dependabot reads anything but a list here as no exclusion at all.
+            # Anything but a list here is not an exclusion Dependabot applies.
             assert isinstance(excluded, list) and REQUIREMENTS.name in excluded, update
 
 
