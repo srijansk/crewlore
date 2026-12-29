@@ -275,7 +275,13 @@ def _compile(store: LoreStore, extractor: Extractor, *, rebuild: bool) -> Compil
     if rebuild:
         # A claim that re-emerges is the same claim: it keeps its usage, its lifecycle
         # status, its entry time and the authority it earned.
-        claims = [_carry_over(c, prior_by_id, result.claims) for c in result.claims]
+        by_shared: dict[str, list[Claim]] = {}
+        for c in result.claims:
+            by_shared.setdefault(_shared_id(c), []).append(c)
+        claims = [
+            _carry_over(c, _prior_record(c, prior_by_id), by_shared[_shared_id(c)])
+            for c in result.claims
+        ]
         # A session whose re-extraction failed (a transient error, an oversized
         # context) keeps what it had: dropping its claims would lose them now and let
         # the stale cache entry bring them back later as new, with everything reset.
@@ -330,18 +336,14 @@ def run_compile(
     return result
 
 
-def _carry_over(claim: Claim, prior_by_id: dict[str, Claim], compiled: list[Claim]) -> Claim:
-    """`claim` with the record the store held for it before the rebuild."""
-    prior = _prior_record(claim, prior_by_id)
+def _carry_over(claim: Claim, prior: Claim | None, same_statement: list[Claim]) -> Claim:
+    """`claim` with the record `prior` held in the store before the rebuild.
+    `same_statement` is every compiled claim on its statement, whatever the verdict."""
     if prior is None:
         return claim
     # A store compiled before opposite verdicts were kept apart counted the dissenting
     # session as support. That part of the authority was never earned.
-    dissenting = {
-        c.provenance.session
-        for c in compiled
-        if c.adoption != claim.adoption and _shared_id(c) == _shared_id(claim)
-    }
+    dissenting = {c.provenance.session for c in same_statement if c.adoption != claim.adoption}
     counted_dissent = any(
         a.ref.startswith(f"{session}#") for a in prior.anchors for session in dissenting
     )
