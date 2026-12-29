@@ -28,7 +28,7 @@ from pydantic import BaseModel
 from lore.actuation import apply_lifecycle
 from lore.capture.ingest import ingest_transcripts
 from lore.compile.pipeline import CompileResult, Extractor, compile_sessions
-from lore.schemas import Claim, Conflict
+from lore.schemas import Claim, Conflict, claim_id, verdict_id
 from lore.serve.server import KnowledgeServer
 from lore.store import LoreStore
 
@@ -274,8 +274,8 @@ def _compile(store: LoreStore, extractor: Extractor, *, rebuild: bool) -> Compil
     result = compile_sessions(sessions, cached, prior_claims=prior_claims)
     if rebuild:
         # A claim that re-emerges is the same claim: it keeps its usage, its lifecycle
-        # status and the authority it earned (the store keeps its entry time by id).
-        claims = [_carry_over(c, prior_by_id.get(c.id)) for c in result.claims]
+        # status, its entry time and the authority it earned.
+        claims = [_carry_over(c, prior_by_id, result.claims) for c in result.claims]
         # A session whose re-extraction failed (a transient error, an oversized
         # context) keeps what it had: dropping its claims would lose them now and let
         # the stale cache entry bring them back later as new, with everything reset.
@@ -330,16 +330,49 @@ def run_compile(
     return result
 
 
-def _carry_over(claim, prior):
+def _carry_over(claim: Claim, prior_by_id: dict[str, Claim], compiled: list[Claim]) -> Claim:
+    """`claim` with the record the store held for it before the rebuild."""
+    prior = _prior_record(claim, prior_by_id)
     if prior is None:
         return claim
+    # A store compiled before opposite verdicts were kept apart counted the dissenting
+    # session as support. That part of the authority was never earned.
+    dissenting = {
+        c.provenance.session
+        for c in compiled
+        if c.adoption != claim.adoption and _shared_id(c) == _shared_id(claim)
+    }
+    counted_dissent = any(
+        a.ref.startswith(f"{session}#") for a in prior.anchors for session in dissenting
+    )
     return claim.model_copy(
         update={
             "usage": prior.usage,
             "status": prior.status,
-            "authority": max(claim.authority, prior.authority),
+            "compiled_at": prior.compiled_at or claim.compiled_at,
+            "authority": (
+                claim.authority if counted_dissent else max(claim.authority, prior.authority)
+            ),
         }
     )
+
+
+def _prior_record(claim: Claim, prior_by_id: dict[str, Claim]) -> Claim | None:
+    """The stored claim that `claim` continues: the one under its id, or, when a
+    statement's verdicts were split or rejoined by this rebuild and the id changed with
+    them, the one that held the same verdict under the other id."""
+    if claim.id in prior_by_id:
+        return prior_by_id[claim.id]
+    shared = _shared_id(claim)
+    for other in (shared, verdict_id(shared, claim.adoption)):
+        prior = prior_by_id.get(other)
+        if prior is not None and prior.adoption == claim.adoption:
+            return prior
+    return None
+
+
+def _shared_id(claim: Claim) -> str:
+    return claim_id(claim.kind, claim.scope, claim.statement)
 
 
 def run_render(store: LoreStore, *, expect_head: str | None = None) -> RenderResult:

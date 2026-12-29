@@ -453,6 +453,78 @@ def test_a_claim_merged_across_verdicts_before_stays_until_a_rebuild(tmp_path):
     assert len(store.load_conflicts()) == 1
 
 
+def _rebuild(store, held="current", declined="not_adopted"):
+    extractor = DictExtractor(
+        {
+            "held": [_claim(_REDIS, "held", kind="decision", adoption=held)],
+            "declined": [_claim(_REDIS, "declined", kind="decision", adoption=declined)],
+        }
+    )
+    run_compile(store, extractor, rebuild=True)
+    return {c.adoption: c for c in store.load_claims()}
+
+
+_RECORD = {
+    "compiled_at": _LONG_AGO, "status": "archived", "authority": 0.8,
+    "usage": UsageStats(times_served=3, times_overridden=3),
+}
+
+
+def _record(claim):
+    return claim.compiled_at, claim.status, claim.authority, claim.usage
+
+
+@pytest.mark.parametrize("first", ["held", "declined"])
+def test_a_rebuild_that_splits_a_statement_keeps_the_record_with_its_verdict(tmp_path, first):
+    # The second session is first seen by the rebuild itself, so the stored claim is
+    # still under the shared id when its verdict gets an id of its own.
+    store = _compile_one_session_after_the_other(tmp_path, (first,))
+    (stored,) = store.load_claims()
+    store.write_claims([stored.model_copy(update=_RECORD)])
+    _signal_session(store, "held" if first == "declined" else "declined", "use idempotency key")
+
+    by_verdict = _rebuild(store)
+    assert sorted(by_verdict) == ["current", "not_adopted"]
+    continued = by_verdict.pop(stored.adoption)
+    (fresh,) = by_verdict.values()
+    assert continued.id != stored.id
+    assert _record(continued) == tuple(_RECORD[k] for k in (
+        "compiled_at", "status", "authority", "usage"))
+    assert (fresh.status, fresh.authority, fresh.usage) == ("active", 0.5, UsageStats())
+    assert fresh.compiled_at > _LONG_AGO
+
+
+def test_a_rebuild_that_splits_a_merged_claim_keeps_its_record_but_not_the_false_support(tmp_path):
+    store = _compile_one_session_after_the_other(tmp_path, ("held", "declined"))
+    by_verdict = {c.adoption: c for c in store.load_claims()}
+    merged_before = by_verdict["current"].model_copy(
+        update={
+            **_RECORD,
+            "id": _claim(_REDIS, "held", kind="decision").id,
+            "anchors": by_verdict["current"].anchors + by_verdict["not_adopted"].anchors,
+            "authority": 0.65,
+        }
+    )
+    store.write_claims([merged_before])
+
+    rebuilt = _rebuild(store)
+    held, declined = rebuilt["current"], rebuilt["not_adopted"]
+    assert _record(held) == (_LONG_AGO, "archived", 0.5, _RECORD["usage"])
+    assert (declined.status, declined.usage) == ("active", UsageStats())
+
+
+def test_a_rebuild_that_ends_the_disagreement_keeps_the_record_of_the_verdict_left(tmp_path):
+    store = _compile_one_session_after_the_other(tmp_path, ("held", "declined"))
+    store.write_claims([
+        c.model_copy(update=_RECORD) if c.adoption == "current" else c
+        for c in store.load_claims()
+    ])
+    rebuilt = _rebuild(store, declined="current")
+    assert list(rebuilt) == ["current"]
+    assert rebuilt["current"].id == _claim(_REDIS, "held", kind="decision").id
+    assert _record(rebuilt["current"]) == (_LONG_AGO, "archived", 0.8, _RECORD["usage"])
+
+
 # GUARDS: a render reproduces the stored claims and nothing else — not a cached
 # extraction `lore compile` has not committed yet, not a claim a teammate removed in
 # review that this machine's gitignored cache still holds.
