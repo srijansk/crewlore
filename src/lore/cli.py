@@ -236,7 +236,8 @@ def status(repo: Path = RepoOpt):
     if orphaned:
         typer.echo(
             f"  ! {len(orphaned)} correction(s) refer to claims no longer in the store "
-            "(re-extracted under a new wording); edit .lore/claims/corrections.jsonl"
+            "(re-extracted under a new wording, or split in two because sessions disagree "
+            "on the verdict); edit .lore/claims/corrections.jsonl"
         )
     typer.echo(f"conflicts: {len(conflicts)}")
     typer.echo(f"sessions:  {len(sessions)} captured")

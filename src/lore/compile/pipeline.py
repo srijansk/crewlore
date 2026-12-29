@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import re
 from itertools import combinations
-from typing import Protocol
+from typing import Protocol, get_args
 
 from pydantic import BaseModel
 
 from lore.capture.signals import session_has_signal
 from lore.compile.extractor import FatalExtractionError
-from lore.schemas import Anchor, Claim, Conflict, NSFEvent
+from lore.schemas import Adoption, Anchor, Claim, Conflict, NSFEvent, claim_id, verdict_id
 
 # Authority rises with the number of independent sessions that support a claim.
 _AUTHORITY_BASE = 0.5
@@ -121,14 +121,18 @@ def compile_sessions(
 
 def _dedup_and_score(candidates: list[Claim]) -> list[Claim]:
     """Cluster claims by content-addressed id; merge anchors, count support,
-    keep the latest observation, and score authority by support count."""
+    keep the latest observation, and score authority by support count.
+
+    A cluster holds one verdict. When sessions give one statement both, each
+    verdict is its own cluster under its own id (`_filed_ids`), so a session that
+    declined an approach is never counted as support for it, nor its quote cited."""
     groups: dict[str, list[Claim]] = {}
     order: list[str] = []
-    for c in candidates:
-        if c.id not in groups:
-            groups[c.id] = []
-            order.append(c.id)
-        groups[c.id].append(c)
+    for c, cid in zip(candidates, _filed_ids(candidates), strict=True):
+        if cid not in groups:
+            groups[cid] = []
+            order.append(cid)
+        groups[cid].append(c)
 
     merged: list[Claim] = []
     for cid in order:
@@ -138,6 +142,7 @@ def _dedup_and_score(candidates: list[Claim]) -> list[Claim]:
         merged.append(
             base.model_copy(
                 update={
+                    "id": cid,
                     "anchors": _merge_anchors(members),
                     "observed_at": _latest_observed(members),
                     "compiled_at": _earliest_compiled(members),
@@ -156,6 +161,54 @@ def _dedup_and_score(candidates: list[Claim]) -> list[Claim]:
             )
         )
     return merged
+
+
+def _filed_ids(candidates: list[Claim]) -> list[str]:
+    """The id each candidate is clustered under: its own, unless that id is contested,
+    and then the id of the verdict the candidate stands for (`schemas.verdict_id`).
+
+    An id is contested when its candidates stand for both verdicts, or when a claim
+    is already filed under one of its verdict ids. The second keeps a pair split for
+    a teammate who has the committed claims and only one of the two sessions."""
+    by_id: dict[str, list[int]] = {}
+    for i, c in enumerate(candidates):
+        by_id.setdefault(c.id, []).append(i)
+    filed = [c.id for c in candidates]
+    for shared, indexes in by_id.items():
+        standing = _standing_verdicts([candidates[i] for i in indexes])
+        own = {verdict: verdict_id(shared, verdict) for verdict in get_args(Adoption)}
+        if len(set(standing)) > 1 or any(vid in by_id for vid in own.values()):
+            for i, verdict in zip(indexes, standing, strict=True):
+                filed[i] = own[verdict]
+    return filed
+
+
+def _standing_verdicts(members: list[Claim]) -> list[str]:
+    """The verdict each claim under one id stands for, in order: its own, unless an
+    earlier claim already accounts for it, whose verdict then stands.
+
+    Stored claims come first (`run._compile`), so the committed line's verdict wins
+    over a re-read of the sessions it was compiled from, as its other unmerged fields
+    do. Only a session the earlier claims do not account for can dissent."""
+    standing: list[str] = []
+    for i, member in enumerate(members):
+        verdict = member.adoption
+        for earlier, earlier_verdict in zip(members[:i], standing, strict=True):
+            if _accounts_for(earlier, member):
+                verdict = earlier_verdict
+                break
+        standing.append(verdict)
+    return standing
+
+
+def _accounts_for(earlier: Claim, later: Claim) -> bool:
+    """Whether `earlier` already holds what `later` brings: the two come from one
+    session, or `earlier` carries every anchor of `later`, which is how a stored claim
+    shows the other sessions that were merged into it."""
+    if earlier.provenance.session == later.provenance.session:
+        return True
+    carried = {(a.ref, a.quote) for a in earlier.anchors}
+    return bool(later.anchors) and all((a.ref, a.quote) in carried for a in later.anchors)
 
 
 _ATTRIBUTION_FIELDS = ("actor", "login", "association")
@@ -209,6 +262,9 @@ def _detect_conflicts(claims: list[Claim]) -> list[Conflict]:
     a collected investigation, not a disagreement. And the pair must carry
     evidence (`_disagreement`), because sharing a topic only says the claims
     answer the same question.
+
+    One statement that carries both verdicts needs no topic to be found
+    (`_split_verdicts`).
     """
     groups: dict[tuple[str, str, str], list[Claim]] = {}
     for c in claims:
@@ -238,6 +294,38 @@ def _detect_conflicts(claims: list[Claim]) -> list[Conflict]:
                         + "."
                     ),
                     detected_at=_latest_observed(involved),
+                )
+            )
+    return conflicts + _split_verdicts(claims, conflicts)
+
+
+def _split_verdicts(claims: list[Claim], recorded: list[Conflict]) -> list[Conflict]:
+    """One statement that one session holds current and another records as not adopted.
+
+    No topic is needed to put these two side by side, and nothing has to be read out
+    of their wording: the statement is the same and the verdicts are opposite. A pair
+    that a shared topic already put in a conflict is not recorded a second time."""
+    covered = [set(c.claim_ids) for c in recorded]
+    by_statement: dict[str, list[Claim]] = {}
+    for c in claims:
+        by_statement.setdefault(claim_id(c.kind, c.scope, c.statement), []).append(c)
+
+    conflicts: list[Conflict] = []
+    for members in by_statement.values():
+        for a, b in combinations(members, 2):
+            if a.adoption == b.adoption or a.provenance.session == b.provenance.session:
+                continue
+            if any({a.id, b.id} <= ids for ids in covered):
+                continue
+            conflicts.append(
+                Conflict(
+                    scope=a.scope,
+                    claim_ids=sorted((a.id, b.id)),
+                    reason=(
+                        f"One statement carries both verdicts within {a.scope}: "
+                        f"{_disagreement(a, b)}."
+                    ),
+                    detected_at=_latest_observed([a, b]),
                 )
             )
     return conflicts
